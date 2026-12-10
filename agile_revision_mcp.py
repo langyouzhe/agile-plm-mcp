@@ -19,17 +19,21 @@ from playwright.async_api import async_playwright, Error as BrowserError
 LOGIN = os.getenv("AGILE_LOGIN_URL", "")
 HOST = urlsplit(LOGIN).hostname
 ATTACH = re.compile(r"^(?:Attachments?|附件)(?:\s*\(\d+\))?$", re.I)
-REV = re.compile(r"revision|修订|版本|\brev\b", re.I)
+# 只认 revision / 修订 / rev。故意不收「版本」，否则 "File Version（文件版本）" 这类
+# 下拉框也会被当成修订版选择框。
+REV = re.compile(r"revision|修订|\brev\b", re.I)
 SEARCH = re.compile(r"quick.?search|simple.?search|search.?text|search.?criter|快速搜|快速查", re.I)
 lock = asyncio.Lock()
 
 
 def stage(message):
+    """记一行进度。MCP 的 stdout 是 JSON-RPC 通道，日志只能写 stderr 和可选的日志文件。"""
+    line = f"{datetime.now().isoformat(timespec='seconds')} {message}"
+    print(line, file=sys.stderr, flush=True)
     path = os.getenv("AGILE_VERIFY_LOG")
     if path:
         with open(path, "a", encoding="utf-8") as stream:
-            print(datetime.now().isoformat(timespec="seconds"), message, file=stream)
-        print(message, file=sys.stderr, flush=True)
+            print(line, file=stream)
 
 
 @asynccontextmanager
@@ -55,6 +59,11 @@ async def open_agile(ctx: Context) -> str:
             return "Agile 窗口已打开。"
         if urlsplit(LOGIN).scheme not in ('http', 'https') or not HOST:
             raise ValueError('请设置 AGILE_LOGIN_URL 为 Agile 登录页地址。')
+        # 标签页被手动关光后 pages 会变空。先收掉旧浏览器，否则会留下没人管的 Edge 进程。
+        if state["browser"] and state["browser"].is_connected():
+            await state["browser"].close()
+        state["browser"] = None
+        state["context"] = None
         browser = await state["driver"].chromium.launch(channel="msedge", headless=False)
         state["browser"] = browser
         context = await browser.new_context(accept_downloads=False)
@@ -238,7 +247,7 @@ async def collect(context, number, report_progress=None):
         stage(f"读取修订版 {index}/{len(options)}")
         if report_progress:
             await report_progress(index - 1, len(options), f"正在读取第 {index}/{len(options)} 个修订版")
-        record = {"revision": option["label"], "status": "unread", "attachments": None}
+        record = {"revision": option["label"], "status": "unread", "attachments": None, "reason": None}
         result.append(record)
         try:
             if counts[option["value"]] != 1:
@@ -271,8 +280,15 @@ async def collect(context, number, report_progress=None):
             # 在旧版 Agile 上可能出现分页、滚动加载或服务端截断。
             # 未知部署的完整性由本地验收者与网页核对。
             record.update(status="visible_rows", pages_read=pages, attachments=rows)
-        except (BrowserError, ValueError) as exc:
-            record["reason"] = str(exc) if isinstance(exc, ValueError) else "页面结构变化或等待控件超时。"
+        except Exception as exc:
+            # 单个修订版读失败只标记这一条，不能让整次查询前功尽弃。
+            if isinstance(exc, ValueError):
+                record["reason"] = str(exc)
+            elif isinstance(exc, BrowserError):
+                record["reason"] = "页面结构变化或等待控件超时。"
+            else:
+                detail = " ".join(str(exc).split())[:200]
+                record["reason"] = f"{type(exc).__name__}：{detail}" if detail else type(exc).__name__
     return {"item_number": number, "scope": "读取可识别的版本与分页；首次使用请核对网页版本数及各版附件总数",
             "revisions": result}
 
@@ -291,7 +307,9 @@ async def list_revision_attachments(item_number: str, ctx: Context) -> dict[str,
 
 async def verify():
     stage("启动 MCP 客户端")
-    env = {"PYTHONUTF8": "1", "AGILE_LOGIN_URL": LOGIN}
+    # StdioServerParameters 的 env 会整体替换父进程环境，必须自己合并，
+    # 否则子进程没有 PATH / SystemRoot。
+    env = {**os.environ, "PYTHONUTF8": "1", "AGILE_LOGIN_URL": LOGIN}
     if os.getenv("AGILE_VERIFY_LOG"):
         env["AGILE_VERIFY_LOG"] = os.environ["AGILE_VERIFY_LOG"]
     params = StdioServerParameters(command=sys.executable, args=[str(Path(__file__).resolve())], env=env)
