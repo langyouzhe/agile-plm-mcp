@@ -1,14 +1,99 @@
 @echo off
-title Agile MCP - Revision Check
 setlocal
 chcp 65001 >nul
-set "AGILE_VERIFY_LOG=%TEMP%\agile-verify-%RANDOM%-%RANDOM%.log"
-echo launcher-started > "%AGILE_VERIFY_LOG%"
-"%~dp0.venv\Scripts\python.exe" -X utf8 "%~dp0agile_revision_mcp.py" --verify
-set "verify_exit=%errorlevel%"
-echo exit-code=%verify_exit% >> "%AGILE_VERIFY_LOG%"
+set "mode=--verify"
+if /i "%~1"=="--start" set "mode=--start"
+if /i "%~1"=="--setup" set "mode=--setup"
+if /i "%~1"=="--interactive" set "mode=--interactive"
+title Agile PLM 助手
+if "%mode%"=="--verify" title Agile PLM 本机查询
+pushd "%~dp0" || exit /b 1
+set "runtime=.venv\Scripts\python.exe"
+set "status=0"
+if "%mode%"=="--interactive" echo 正在准备 Agile 助手，请稍候……
+
+if not exist "%runtime%" goto install
+"%runtime%" -c "import mcp, playwright.async_api" >nul 2>&1
+if not errorlevel 1 goto configured
+
+:install
 echo.
-echo Exit code: %verify_exit%
-echo Log: "%AGILE_VERIFY_LOG%"
-pause
-exit /b %verify_exit%
+echo 首次使用需要准备 Python 环境，并下载查询组件。
+echo 文件将放在本目录的 .venv 文件夹，安装成功后可以重复使用。
+choice /c YN /n /m "现在安装？输入 Y 安装，N 退出。 [Y/N] "
+if errorlevel 2 goto cancelled
+if errorlevel 1 goto prepare
+goto cancelled
+
+:prepare
+if exist "%runtime%" goto dependencies
+py -3.12 -V >nul 2>&1
+if not errorlevel 1 (
+    py -3.12 -m venv .venv
+    goto check_env
+)
+python -c "import sys; sys.exit(sys.version_info[:2] != (3, 12))" >nul 2>&1
+if errorlevel 1 goto no_python
+python -m venv .venv
+
+:check_env
+if errorlevel 1 goto install_failed
+if not exist "%runtime%" goto install_failed
+
+:dependencies
+echo 正在安装组件，请等待安装结果……
+"%runtime%" -m pip install --disable-pip-version-check -r requirements.txt
+if errorlevel 1 goto install_failed
+
+:configured
+if "%mode%"=="--setup" goto run
+if exist "agile_config.json" goto run
+if defined AGILE_LOGIN_URL goto run
+"%runtime%" -X utf8 agile_plm_mcp.py --setup
+if errorlevel 1 goto setup_failed
+
+:run
+if "%mode%"=="--interactive" goto interactive
+if "%mode%"=="--verify" (
+    set "AGILE_VERIFY_LOG=%TEMP%\agile-verify-%RANDOM%-%RANDOM%.log"
+    echo 正在启动本机查询。打开 Edge 后，请在浏览器里登录。
+)
+"%runtime%" -X utf8 agile_plm_mcp.py %mode%
+goto result
+
+:interactive
+"%runtime%" -X utf8 助手.py
+
+:result
+set "status=%errorlevel%"
+if "%status%"=="0" goto finish
+echo.
+echo 本次运行已结束。可先查看上方最后一条提示，再决定是否重试。
+if "%mode%"=="--verify" echo 本次日志位置 "%AGILE_VERIFY_LOG%"
+goto finish
+
+:cancelled
+echo 已取消安装。准备好后可重新双击启动文件。
+goto finish
+
+:no_python
+echo 未找到 Python 3.12。请安装该版本，或请维护者帮你准备本目录的 .venv。
+set "status=3"
+goto finish
+
+:install_failed
+echo 环境准备未完成。请先查看上面的安装错误，检查 Python 环境和软件源的网络连接，然后重试。
+set "status=3"
+goto finish
+
+:setup_failed
+echo 设置未完成。重新双击可以再次进入设置。
+set "status=2"
+
+:finish
+popd
+if "%mode%"=="--interactive" if "%status%"=="0" exit /b 0
+echo.
+echo 按任意键关闭此窗口。
+pause >nul
+exit /b %status%

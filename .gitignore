@@ -2,3 +2,10 @@
 __pycache__/
 *.log
 .env
+# 登录状态和本机配置，绝不能提交
+.edge-profile/
+agile_config.json
+给AI的交接文字.txt
+previews/
+# 排错诊断产物（可能含页面文字）
+attachment_debug.json
