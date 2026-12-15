@@ -78,7 +78,7 @@ const D = {
   E: {mode:'repeat', count:1, attach:[['E1.pdf','1']], changes:[], where:[]},
   F: {mode:'nested', count:null, attach:[['N1.pdf','1'],['N2.pdf','2']], changes:[], where:[]},
   // 模拟真实 Agile GMSection：全空 th 行、表头词写在普通 td 行、表头表与数据表分离且夹空表
-  G: {mode:'gmsection', count:1, attach:[['G1.pdf','1']], changes:[], where:[]},
+  G: {mode:'gmsection', count:null, attach:[['G1.pdf','1']], changes:[], where:[]},
   // 模拟真机 A 版：首次点开标签只有表头、数据行异步迟到；重点标签后才渲染数据行
   H: {mode:'lazy', count:1, attach:[['H1.pdf','1']], changes:[], where:[]},
   // 模拟真机最坏情况：附件面板连表格都没渲染，只有文件名文字（文字兜底）
@@ -125,7 +125,8 @@ function render(){
       const spacer = '<table class="GMSection"><tr><th></th><th></th></tr><tr><td></td><td></td></tr></table>';
       const dataTable = '<table class="GMSection">' + blankTh
         + '<tr>' + vals.map(v => '<td>' + v + '</td>').join('') + '</tr></table>';
-      panel.innerHTML = headTable + spacer + dataTable + '<div>0 of 1 rows selected</div>';
+      panel.innerHTML = headTable + spacer + dataTable
+        + '<div id="table_footer"><span>0</span> of <span>1</span> rows selected</div>';
       return;
     }
     if (d.mode === 'lazy') {
@@ -521,6 +522,29 @@ async def main():
             await client.call_tool("use_fixture", {})
 
             print("\n[1] 附件四态")
+            with patch.object(sys, "stderr") as broken_log:
+                broken_log.write.side_effect = OSError(22, "Invalid argument")
+                with patch.dict(os.environ, {"AGILE_VERIFY_LOG": str(Path(__file__).parent)}):
+                    server.stage("读取修订版 1/2")
+                    check("进度管道和日志文件同时不可写时仍可继续", broken_log.write.called)
+
+            await load(ITEM_HTML)
+            await page.evaluate("""() => {
+                const select = document.getElementById('revSelectName');
+                select.parentElement.id = 'rightpanecontent';
+                select.onchange = () => setTimeout(() => {
+                    const updated = select.cloneNode(true);
+                    updated.value = select.value;
+                    updated.dataset.loaded = updated.value;
+                    select.replaceWith(updated);
+                    show('title');
+                }, 500);
+            }""")
+            _, select = await server.open_item(context, "TEST-01")
+            option = (await server.revision_options(select))[1]
+            _, refreshed = await server.switch_revision(context, "TEST-01", option)
+            check("等到详情区完成替换后才读取新版", await refreshed.get_attribute("data-loaded") == "B")
+
             await load(ITEM_HTML)
             data = await call(client, "list_revision_attachments", {"item_number": "TEST-01"})
             by_rev = {r["revision"]: r for r in data["revisions"]}
@@ -545,6 +569,9 @@ async def main():
                   and [a["file_name"] for a in by_rev["G"]["attachments"]] == ["G1.pdf"]
                   and by_rev["G"]["attachments"][0].get("file_version") == "1",
                   by_rev["G"])
+            check("G 合并页脚里分开的数字和文字核对数量",
+                  by_rev["G"]["declared_count"] is None and by_rev["G"]["declared_rows"] == 1
+                  and by_rev["G"]["count_verified"], by_rev["G"])
             check("H（数据行迟到，重点标签后补渲染）能读到附件",
                   by_rev["H"]["status"] == "ok"
                   and [a["file_name"] for a in by_rev["H"]["attachments"]] == ["H1.pdf"],

@@ -38,7 +38,7 @@ import shlex
 import sys
 import time
 from collections import Counter
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -380,12 +380,18 @@ class Incomplete(Exception):
 
 
 def stage(message):
-    """记一行进度。MCP 的 stdout 是 JSON-RPC 通道，日志只能写 stderr 和可选的日志文件。"""
+    """各自尝试输出进度。日志通道失效时仍要继续查询，不能改写到 MCP 的 stdout。"""
     line = f"{datetime.now().isoformat(timespec='seconds')} {message}"
-    print(line, file=sys.stderr, flush=True)
+    if sys.stderr is not None:
+        with suppress(OSError, ValueError):
+            if sys.stderr is sys.__stderr__ and not sys.stderr.isatty():
+                # 直接写管道，防止断开后残余数据在 Python 退出时再次刷新失败。
+                os.write(sys.stderr.fileno(), (line + "\n").encode("utf-8"))
+            else:
+                print(line, file=sys.stderr, flush=True)
     path = os.getenv("AGILE_VERIFY_LOG")
     if path:
-        with open(path, "a", encoding="utf-8") as stream:
+        with suppress(OSError, ValueError), open(path, "a", encoding="utf-8") as stream:
             print(line, file=stream)
 
 
@@ -824,8 +830,15 @@ async def switch_revision(context, number, option):
     if len(title) != 1:
         raise Unreadable("无法定位 Title Block 标签以确认版本切换。")
     await title[0].click(timeout=5000)
+    await frame.locator("#ATTACHMENTS_FILELIST").wait_for(state="hidden", timeout=10000)
     if await select.input_value() != option["value"]:
+        # Agile 先改变下拉框的值，等服务器返回才替换详情区。此时旧控件仍能读到新值。
+        previous = await select.element_handle()
+        replaces_control = await previous.evaluate(
+            "e => e.id === 'revSelectName' && !!e.closest('#rightpanecontent')")
         await select.select_option(value=option["value"], timeout=5000)
+        if replaces_control:
+            await frame.wait_for_function("e => !e.isConnected", arg=previous, timeout=15000)
     for _ in range(25):
         detail = await find_detail(context, number)
         if detail and await detail[1].input_value() == option["value"]:
@@ -1075,6 +1088,12 @@ async def attachments_from_text(frame):
 ROW_TOTAL_JS = """() => {
   const re = /(\\d+)\\s+of\\s+(\\d+)\\s+rows?\\s+selected/i;
   const out = new Set();
+  // Agile 页脚的数字和文字分属不同节点，只有合起来才能读到完整的行数提示。
+  for (const footer of document.querySelectorAll('#table_footer, .table_footer')) {
+    if (!footer.getClientRects().length || getComputedStyle(footer).visibility === 'hidden') continue;
+    const hit = footer.innerText.match(re);
+    if (hit) out.add(Number(hit[2]));
+  }
   const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   let node, seen = 0;
   while ((node = walk.nextNode()) && seen < 8000) {
@@ -1260,6 +1279,7 @@ async def read_revision_attachments(context, number, option, ambiguous=False):
                 away = await tab(frame, TITLE)
                 if len(away) == 1:
                     await away[0].click(timeout=5000)
+                    await frame.locator("#ATTACHMENTS_FILELIST").wait_for(state="hidden", timeout=10000)
                 await asyncio.sleep(0.8)
                 back = await tab(frame, ATTACH)
                 if len(back) == 1:
@@ -3521,4 +3541,7 @@ if __name__ == "__main__":
             stage(f"验证器结束：{type(error).__name__}")
             raise
     else:
+        # Windows 管道可能默认用 GBK，而 MCP 客户端按 UTF-8 读取进度。
+        if hasattr(sys.stderr, "reconfigure"):
+            sys.stderr.reconfigure(encoding="utf-8", errors="backslashreplace")
         app.run(transport="stdio")
