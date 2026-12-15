@@ -493,7 +493,121 @@ async def desktop_checks(context, load):
         root.destroy()
 
 
+
+INBOX_HTML = """<!doctype html><meta charset="utf-8"><input name="quickSearch">
+<a id="top_home" onclick="show(0)">Home</a>
+<div id="inboxTabs" hidden><ul></ul></div><main></main>
+<script>
+const labels = ['Workflow Routings','My Assignments','Notifications'];
+const ids = ['WORKFLOW_ROUTING_TABLE_GRID','MYTODOLIST_TABLE_GRID','NOTIFICATION_TABLE_GRID'];
+const headers = [
+ ['Number','Status','Action','Routed Date','Description'],
+ ['Name','Status','Due Date','Owner','Related To','% Complete','Completed Date'],
+ ['Subject','Regarding','Sent By','Received']];
+const rows = [
+ [['DA-101','Review','Await Approval','12/10/2026','Review part'],
+  ['DA-102','Pending Approval','Review','12/11/2026','Review document']],
+ [['A','In Progress','12/14/2026','Alex','DA-101','50%',''],
+  ['A','In Progress','12/14/2026','Alex','DA-101','50%',''],
+  ['B','Completed','12/11/2026','Alex','DA-101','100%','12/14/2026'],
+  ['C','Open','2026-12-15','Sam','DA-102','0%',''],
+  ['D','Cancelled','12/12/2026','Sam','DA-102','0%',''],
+  ['E','Review in queue','12/11/2026','Alex','DA-101','',''],
+  ['F','Open','garbled','Alex','DA-103','',''],
+  ['G','Completed','12/14/2026','Sam','DA-102','100%','']],
+ [['Pat has Rejected DA-101','DA-101','Pat','12/14/2026 11:00:00 PM CST'],
+  ['Your actions are required for DA-101','DA-101','Pat','12/15/2026'],
+  ['Pat has approved DA-101','DA-101','Pat','12/15/2026']]
+];
+let range='90 days', fault='';
+function show(i){
+ const tabs=document.getElementById('inboxTabs');
+ tabs.hidden=false;
+ tabs.children[0].innerHTML=labels.map((s,j)=>'<li id="'+(i===j?'selectedTab':'')+
+   '"><a href="#" onclick="show('+j+');return false">'+s+'</a></li>').join('');
+ const id=ids[i], data=i===2 && range!=='All'?rows[i].slice(0,1):rows[i];
+ const cells=row=>row.map(x=>'<td>'+x+'</td>').join('');
+ const render=rs=>'<table><tbody>'+rs.map(row=>'<tr class="GMDataRow">'+cells(row)+'</tr>').join('')+'</tbody></table>';
+ const count=data.length+(i===2 && fault==='count'?1:0);
+ const date=i===2?'<select id="NOTIFICATION_ROUTING_DATE_FILTER" onchange="range=this.value;show(2)">'+
+  ['90 days','All'].map(x=>'<option '+(range===x?'selected':'')+'>'+x+'</option>').join('')+'</select>':
+  i===0?'<select id="WORKFLOW_ROUTING_DATE_FILTER"><option>All</option></select>':'';
+ document.querySelector('main').innerHTML=date+'<table id="'+id+'"><tr><td><div class="GMHeadMid"><table>'+
+  '<tr class="GMHeaderRow">'+cells(headers[i])+'</tr></table></div>'+
+  '<div class="GMBodyMid" style="height:40px;overflow:auto">'+
+  '<div class="GMPageFirst" style="min-height:60px">'+render(data.slice(0,2))+'</div>'+
+  (data.length>2?'<div class="GMPage" style="min-height:60px"></div>':'')+'</div></td></tr></table>'+
+  '<table><tr><td><strong id="totalCount_'+id+'">'+count+'</strong></td></tr></table>';
+ const m=document.querySelector('.GMBodyMid');
+ m.onscroll=()=>{if (m.scrollTop>0) m.children[1].innerHTML=render(
+  fault==='repeat' && i===2?data.slice(0,2):data.slice(2));};
+}
+</script>"""
+
+
+async def workbench_checks(page, load, client, call):
+    from datetime import datetime
+    await load(INBOX_HTML)
+    async def query(**args):
+        return await call(client, "query_workbench", args)
+
+    with patch.object(server, "datetime") as clock:
+        clock.now.return_value = datetime(2026, 12, 15, 10)
+        result = await query(limit=2)
+        info = result.get("summary", {})
+        check("工作台首页、虚拟翻页与全量汇总", info.get("matched") == 12 and
+              len(result["rows"]) == 2 and result["next_offset"] == 2 and
+              result["sources"]["notifications"]["pages_read"] == 2, result)
+        check("原范围和页签恢复", await page.evaluate(
+            "range==='90 days' && document.querySelector('#selectedTab').innerText==='Workflow Routings'"))
+        check("同一工单不同任务保留，重复行只计一次", info.get("active") == 5 and
+              result["sources"]["assignments"]["duplicates"] == 1, info)
+        check("逾期排除已完成、取消、今天到期与未知", info.get("overdue") == 1 and
+              info.get("due_today") == 1 and info.get("needs_review") == 2, info)
+        approval = await query(view="approvals")
+        check("审批按当前动作识别，排除仅供审阅", [r["number"] for r in approval["rows"]] == ["DA-101"])
+        filtered = await query(source="assignments", owner="alex", keyword="da-101", view="overdue")
+        check("来源、负责人、关键字组合过滤", [r["title"] for r in filtered["rows"]] == ["A"])
+        rejected = await query(view="rejected")
+        check("驳回通知不算待办，发件人不算负责人", len(rejected["rows"]) == 1 and
+              not rejected["rows"][0]["owner"] and not rejected["rows"][0]["active"])
+        week = (await query(view="week"))["summary"]
+        check("本周完成按完成日，提醒和到期日不作完成日", week["completed_this_week"] == 1 and
+              week["completion_date_missing"] == 1 and week["open_now"] == 5, week)
+        today = await query(view="today")
+        check("今天含逾期与无日期待办，历史驳回不混入", today["summary"]["matched"] == 5, today)
+        for fault in ("repeat", "count"):
+            await page.evaluate("f=>fault=f", fault)
+            partial = await query()
+            check("重复页或总数不符不报完整 "+fault, partial["status"] == "incomplete" and
+                  partial["summary"]["matched"] == 9 and partial["warnings"], partial)
+        check("没有单号不展开图纸", "__error__" in await query(drawings=True))
+        check("无效分页参数拒绝", "__error__" in await query(limit=0))
+        check("只认完整的待审批动作", server.tasks.classify("routings",
+              {"action":"Not Awaiting Approval", "status":"Review"}) == "unknown")
+        check("跨年中文日期与错误月日", str(server.tasks.day("2027年1月1日")) == "2027-01-01"
+              and server.tasks.day("13/01/2026") is None)
+
+
 async def main():
+    # Local fixtures render synchronously or on a second tab click. Avoid production-length
+    # waits for intentionally missing tables and never overwrite a user's diagnostic dump.
+    original_pick = server.pick_table
+    original_write = Path.write_text
+
+    async def fixture_pick(frame, anchors, what, unique_anchor=True, wait=12.0):
+        return await original_pick(frame, anchors, what, unique_anchor, min(wait, 1.0))
+
+    def fixture_write(path, *args, **kwargs):
+        if path == Path(__file__).resolve().with_name("attachment_debug.json"):
+            return 0
+        return original_write(path, *args, **kwargs)
+
+    with patch.object(server, "pick_table", fixture_pick), patch.object(Path, "write_text", fixture_write):
+        await run_checks()
+
+
+async def run_checks():
     async with async_playwright() as driver:
         browser = await driver.chromium.launch(channel="msedge", headless=True)
         context = await browser.new_context()
@@ -1007,6 +1121,9 @@ async def main():
 
             print("\n[15] 图形窗口与六项操作")
             await desktop_checks(context, load)
+
+            print("\n[16] 个人工作台")
+            await workbench_checks(page, load, client, call)
 
         await browser.close()
 

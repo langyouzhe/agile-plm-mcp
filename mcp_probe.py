@@ -18,6 +18,7 @@ SERVER = Path(__file__).resolve().with_name("agile_plm_mcp.py")
 EXPECTED_TOOLS = (
     "open_agile",
     "describe_current_page",
+    "query_workbench",
     "list_revision_attachments",
     "compare_revision_attachments",
     "list_revision_changes",
