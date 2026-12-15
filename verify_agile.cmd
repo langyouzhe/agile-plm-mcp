@@ -5,8 +5,10 @@ set "mode=--verify"
 if /i "%~1"=="--start" set "mode=--start"
 if /i "%~1"=="--setup" set "mode=--setup"
 if /i "%~1"=="--interactive" set "mode=--interactive"
+if /i "%~1"=="--agent" set "mode=--agent"
 title Agile PLM 助手
 if "%mode%"=="--verify" title Agile PLM 本机查询
+if "%mode%"=="--agent" title Agile MCP 接入 Agent
 pushd "%~dp0" || exit /b 1
 set "runtime=.venv\Scripts\python.exe"
 set "status=0"
@@ -54,6 +56,7 @@ if errorlevel 1 goto setup_failed
 
 :run
 if "%mode%"=="--interactive" goto interactive
+if "%mode%"=="--agent" goto agent
 if "%mode%"=="--verify" (
     set "AGILE_VERIFY_LOG=%TEMP%\agile-verify-%RANDOM%-%RANDOM%.log"
     echo 正在启动本机查询。打开 Edge 后，请在浏览器里登录。
@@ -63,6 +66,19 @@ goto result
 
 :interactive
 "%runtime%" -X utf8 助手.py
+
+:agent
+"%runtime%" -X utf8 -B mcp_probe.py
+if errorlevel 1 goto agent_failed
+"%runtime%" -X utf8 -B agent_config.py
+if errorlevel 1 goto agent_failed
+goto finish
+
+:agent_failed
+echo.
+echo MCP 服务自检或配置生成没有完成，请把上面的提示发给维护者。
+set "status=4"
+goto finish
 
 :result
 set "status=%errorlevel%"

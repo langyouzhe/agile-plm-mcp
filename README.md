@@ -2,6 +2,17 @@
 
 这个原型通过 Edge 读取当前 Agile 账号可见的料号、修订版和附件。第一次在自己的部署上使用时，请用一个熟悉的料号核对版本和附件。网页变更后可能需要重新校准。长期集成也可评估 Agile SDK 或 Agile Integration Services。
 
+## 把助手接入同事的 AI 客户端
+
+如果希望不懂程序的同事直接用中文办事，可以把本项目作为 MCP 服务接入他们自己的 AI 客户端（agent）：
+
+1. 把项目文件夹复制到同事电脑（不要复制别人的 `.edge-profile/` 和 `agile_config.json`，登录状态不能共用）。
+2. 双击 **`接入Agent.cmd`**：自动准备运行环境、引导填写 Agile 登录地址（默认只读），做一次 MCP 握手自检，并生成 `agile-mcp-config.json`。
+3. 把该配置合并进同事所用 AI 客户端的 MCP 设置，重启客户端；详细位置和手工配置见 [MCP接入.md](MCP接入.md)。
+4. 在对话里说「打开 Agile」，在专用 Edge 里用自己的账号登录，之后用中文提问即可。
+
+登录始终由员工本人在专用 Edge 里完成，工具不接触也不保存账号密码；写操作默认关闭。
+
 ## 第一次查询
 
 1. 在 Windows 上双击 **`启动助手.cmd`**。需要 Microsoft Edge 和带 Tcl/Tk 窗口组件的 Python 3.12。第一次运行如果提示安装查询组件，输入 `Y`，等待安装完成。若提示设置，填写 Agile 登录页地址，权限选项直接按回车保持只读。
@@ -169,6 +180,7 @@ py -3.12 -m venv .venv
 | 双击 `启动助手.cmd` | 打开图形窗口，自动尝试打开或复用专用 Edge。 |
 | `.\启动助手.cmd --setup` | 设置登录地址和权限。 |
 | 双击 `verify_agile.cmd` 或运行 `.\启动助手.cmd --verify` | 在控制台通过 MCP 查询和诊断。 |
+| 双击 `接入Agent.cmd` 或运行 `.\启动助手.cmd --agent` | 首次接入 AI 客户端：准备环境、自检 MCP，并生成客户端配置片段。 |
 | `.\.venv\Scripts\python.exe 助手.py 状态` | 检查是否连接到已打开的专用 Edge。用 `--help` 查看其他命令行操作。 |
 
 ### 登录地址与权限
@@ -231,7 +243,7 @@ MCP 服务的进度和错误写入 `stderr`，`stdout` 用于 JSON-RPC 通信。
 
 ## 文件说明
 
-- `启动助手.cmd` 和 `verify_agile.cmd` 负责启动、安装依赖和设置。
+- `启动助手.cmd` 和 `verify_agile.cmd` 负责启动、安装依赖和设置；`接入Agent.cmd`、`agent_config.py`、`mcp_probe.py` 负责为 AI 客户端生成 MCP 配置并做只握手自检。
 - `助手.py` 提供图形窗口和命令行入口，`开窗.py` 负责打开或复用专用 Edge。
 - `agile_desktop.py` 提供中文图形窗口，`agile_results.py` 负责整理查询结果。
 - `agile_plm_mcp.py` 提供 MCP 服务和查询、预览、写入逻辑。

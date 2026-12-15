@@ -9,3 +9,8 @@ agile_config.json
 previews/
 # 排错诊断产物（可能含页面文字）
 attachment_debug.json
+# 本机临时文件与给 Agent 客户端的本机路径配置
+tmp/
+pip-metadata-*/
+pip-unpack-*/
+agile-mcp-config.json

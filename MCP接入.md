@@ -1,25 +1,61 @@
 # MCP 接入说明
 
-这份文档说明如何把本项目作为一个 MCP 服务接到任意 AI 客户端（agent）。
+这份文档说明如何把本项目作为一个**标准 MCP 服务**接入任意 AI 客户端（agent），
+让不懂 AI 或程序的同事也能用中文说出需求、由 agent 调工具完成 Agile 里的工作。
+
 本项目只提供**工具层**：读 Agile 页面、查关联、做本地预览。它不含大模型，
 也不决定用哪个 AI——那是客户端的事。这种分层叫「模型无关的工具层」，
-好处是换客户端不用改工具。
+好处是换客户端不用改工具，换同事只需换一份本机配置。
 
 ## 一、这套服务是什么
 
-- 协议：标准 MCP（Model Context Protocol），传输方式为 stdio。
+- 协议：标准 MCP（Model Context Protocol），传输方式为 stdio（JSON-RPC）。
+- 服务入口：`agile_plm_mcp.py`，由 AI 客户端按 MCP 配置启动。
 - 服务名：`agile-plm`。
 - 工具数：14 个（见下文）。
-- 依赖：本机 Python 虚拟环境 + Playwright + 一个专用 Edge 浏览器资料。
-- 网络：**工具层不需要外网**。只有客户端的大模型需要联网（那部分与本项目无关）。
+- 工作方式：MCP 服务在本机用 Playwright 驱动一个专用 Edge 窗口，
+  浏览器资料目录固定为 `.edge-profile/`。登录由员工本人在这个窗口里完成，
+  工具**不接触、不保存账号密码**。
+- 网络：工具层只需要本机能访问公司的 Agile；它本身不访问外网。
+  只有 AI 客户端里的大模型需要联网（那部分与本项目无关）。
 - 数据：查询是只读的，只读取页面上已显示的修订版、附件和关联，不下载附件。
-  写操作（建单、改字段、上传）默认关闭，且必须预览、确认、核对后才执行。
+  写操作（建单、改字段、上传）默认关闭，且必须预览、用户确认、核对后才执行。
+- 握手说明：服务在 MCP 初始化时会下发一段中文使用说明（`instructions`），
+  告诉模型用大白话回复、用户明确确认前不做写操作、失败时如何解释。
+  支持展示这段说明的客户端会自动生效。
 
-## 二、在客户端里配置
+## 二、同事第一次接入（推荐）
 
-在客户端的 MCP 配置文件（例如 WorkBuddy 的 `~/.workbuddy/mcp.json`、
-Claude Desktop 的 `claude_desktop_config.json`）里加入一项。
-把下面的路径换成本机项目的实际路径：
+以 Windows 为例，同事按下面四步完成：
+
+1. 把整个项目文件夹复制到自己的电脑，例如 `D:\agile-plm-mcp`。
+   **不要复制别人的 `.edge-profile/`（登录状态）和 `agile_config.json`（本机配置）**，
+   每个同事要用自己的 Agile 账号、在自己的专用 Edge 里登录。
+2. 双击项目目录里的 **`接入Agent.cmd`**（等价于命令行运行 `.\启动助手.cmd --agent`）：
+   - 首次会在项目目录创建 `.venv` 并安装 `requirements.txt` 里的组件
+     （需要能访问 Python 软件源；单位内网源请按管理员提供的地址安装）。
+   - 如果还没有 `agile_config.json`，会引导填写 Agile 登录页地址；
+     权限问题直接按回车即保持只读（最安全的默认）。
+   - 自动运行 `mcp_probe.py` 做 MCP 握手和工具清单自检：
+     只握手、列工具，不调用工具、不打开浏览器。
+   - 生成 `agile-mcp-config.json`，里面是已填好本机绝对路径的 `agile-plm` 配置。
+3. 打开自己所用 AI 客户端的 MCP / MCP 服务器设置，
+   把 `agile-mcp-config.json` 中的 `agile-plm` 配置合并进去（不要删掉原有其他服务），
+   保存后**重启客户端**——MCP 工具只在会话启动时加载。
+   常见位置（以客户端实际版本为准）：
+   - WorkBuddy：`~/.workbuddy/mcp.json`
+   - Claude Desktop（Windows）：`%APPDATA%\Claude\claude_desktop_config.json`
+   - 其他客户端：在其设置里找「MCP」「MCP Servers」「工具服务」之类的入口，
+     添加一个本地 stdio 服务。
+   重启后应该能看到 14 个 `agile-plm` 工具。
+4. 在对话里说「打开 Agile」，在弹出的专用 Edge 窗口里用自己的账号登录，
+   看到 Agile 主界面后回到对话，就可以直接用中文提问。
+
+> 为避免多人同时操作同一浏览器导致页面串位，请不要在多个客户端/窗口同时发起查询。
+
+## 三、手工配置与自检
+
+如果客户端是手工管理 MCP 配置，加入下面这一项（把路径换成本机实际路径）：
 
 ```json
 {
@@ -32,28 +68,29 @@ Claude Desktop 的 `claude_desktop_config.json`）里加入一项。
 }
 ```
 
-配置后需要在客户端界面里**信任 / 启用**这个服务，并**重启客户端会话**——
-MCP 工具只在会话启动时加载。启用成功后，客户端应能看到 14 个工具。
+重新生成配置片段（会打印并写入项目目录下的 `agile-mcp-config.json`）：
 
-自检：在项目目录运行下面这条命令，能连上服务并列出工具，说明配置没问题
-（只握手、不调用工具、不打开浏览器）：
-
-```
-.\.venv\Scripts\python.exe -X utf8 -B ..\..\work\probe_mcp.py
+```powershell
+.\.venv\Scripts\python.exe -X utf8 -B agent_config.py
 ```
 
-（若 `work\probe_mcp.py` 不在，见文末「自检脚本」。）
+只握手、不调用工具的自检：
 
-## 三、第一次使用
+```powershell
+.\.venv\Scripts\python.exe -X utf8 -B mcp_probe.py
+```
+
+成功时会看到服务名 `agile-plm`、14 个工具，以及「服务提示：已随握手下发」。
+自检不打开浏览器，也不会触发登录。
+
+## 四、第一次使用
 
 1. 对客户端说「打开 Agile」，或双击项目里的 `启动助手.cmd` 用图形窗口登录。
 2. **登录必须由本人完成**，在专用 Edge 里输入账号密码。本工具不接触、不保存账号密码。
 3. 登录状态会记住，之后一般不用每次重登。
 4. 然后用自然语言提问即可，例如「查一下料号 XXX 各版本的附件」。
 
-> 为避免多人同时操作同一浏览器导致页面串位，请不要在多个客户端/窗口同时发起查询。
-
-## 四、14 个工具
+## 五、14 个工具
 
 只读工具（安全，可随意调用）：
 
@@ -79,54 +116,60 @@ MCP 工具只在会话启动时加载。启用成功后，客户端应能看到 
 | `create_eco` | 建未提交的 ECO | 默认关闭，需环境变量开启 |
 | `update_item_field` | 改物料字段 | 默认关闭，需预览确认 |
 
-## 五、返回值约定
+每个工具的输入参数和中文说明都在 MCP 工具定义里，agent 会自动看到；
+同事不需要记工具名，只需用中文说需求。
+
+## 六、写操作的两步确认
+
+凡是会改动 Agile 的动作，都必须先预览、用户明确同意后才执行：
+
+1. **预览**：第一次不带或带空 `confirm_token` 调用写工具，只返回要改什么，
+   并附一个一次性 `confirm_token`（15 分钟内有效）。
+   预览内容会用 `for_user` 和参数展示给用户确认。
+2. **确认后执行**：用户明确说「确认 / 可以 / 传吧」之后，agent 才带
+   `confirm_token` 再调用一次，真正写入。
+3. 令牌只存在当前 MCP 服务进程的内存里，一次有效，并与预览参数绑定；
+   服务重启或预览内容变化后必须重新预览。
+4. 执行后工具会读回页面核对；读不回或超时返回 `unknown`，
+   **不会自动重试**，避免重复建单、重复上传。
+5. 写入默认关闭。管理员需在获准的测试环境通过 `启动助手.cmd --setup`
+   或环境变量（`AGILE_WRITE_ENV=test`、`AGILE_TEST_HOSTS`、`AGILE_EDITABLE_FIELDS`、
+   `AGILE_UPLOAD_ENABLED`）明确开启；只读使用时保持默认即可。
+
+## 七、返回值约定
 
 每个工具都返回结构化结果，并额外带两个给人看的字段：
 
 - `for_user`：一段中文摘要，客户端可以直接念给用户。
 - `next_step`：建议的下一步动作。
 
-查询类结果里，附件/表格项通常带 `status` 字段：`ok`（读到）、`no_attachments`（页面明确为空）、
-`incomplete`（读到但无法确认完整）、`read_failed`（读取失败，见 `reason`）。
+查询类结果里，附件/表格项通常带 `status` 字段：
+
+- `ok`（读到）
+- `no_attachments` / `no_records`（页面明确为空）
+- `incomplete`（读到但无法确认完整）
+- `read_failed`（读取失败，见 `reason`）
+
 **客户端应如实展示失败，不要把 `read_failed` 说成成功。**
 
-## 六、换环境时要改什么
+## 八、换电脑、换客户端、换环境时要改什么
 
-- **换电脑**：整目录复制过去，重新建 `.venv` 并装 `requirements.txt`，改配置里的两个路径。
-- **换客户端**：只改客户端的 MCP 配置文件，工具本体不动。
-- **Agile 页面改版导致读不到**：用 `probe_agile_page` 导出结构，按 README「已适配的网页结构」一节校准表头/标签。
+- **换电脑**：整目录复制过去，重新运行 `接入Agent.cmd`（或 `启动助手.cmd --setup`）
+  准备 `.venv` 和本机配置；不要沿用别人机器上的 `.venv`、`.edge-profile/` 和配置。
+- **换客户端**：只改客户端的 MCP 配置（把 `agile-mcp-config.json` 的内容放进去），
+  工具本体不动。
+- **换同事**：每人一份本机目录、自己的 Agile 账号登录、自己的专用 Edge；
+  不要把同一份 `.edge-profile/` 复制给多人共用。
+- **Agile 页面改版导致读不到**：用 `probe_agile_page` 导出结构，
+  按 README「已适配的网页结构」一节校准表头/标签。
   README 已记录本部署遇到过的几种特殊表格结构。
 
-## 七、已知边界
+## 九、已知边界
 
 - 图形窗口只提供查询和本地预览，**没有真正的上传入口**。
 - 生产系统的写操作尚未真机验证，默认关闭。
 - Agile 的附件面板偶发加载不稳定（某修订版时有时无）；工具已做多次重试和文字兜底，
   兜底结果会明确标注「文字提取·未核对」，客户端应提示人工确认。
 - 离线测试通过 ≠ 真实 Agile 验证通过。真机结果以 README 验证栏为准。
-
-## 附：自检脚本
-
-若需要，可新建 `work\probe_mcp.py`（放在项目上一级目录的 `work` 下），内容如下：
-
-```python
-import asyncio
-from mcp import StdioServerParameters, ClientSession
-from mcp.client.stdio import stdio_client
-
-SERVER = r"<项目绝对路径>\agile_plm_mcp.py"
-PYTHON = r"<项目绝对路径>\.venv\Scripts\python.exe"
-
-async def main():
-    params = StdioServerParameters(command=PYTHON, args=[SERVER])
-    async with stdio_client(params) as (read, write):
-        async with ClientSession(read, write) as session:
-            await session.initialize()
-            tools = await session.list_tools()
-            print("tool_count:", len(tools.tools))
-            for t in tools.tools:
-                print(" -", t.name)
-
-if __name__ == "__main__":
-    asyncio.run(main())
-```
+- 本项目按「每个员工在自己电脑上运行一份 MCP 服务」设计；
+  目前没有实现多账号共用的 HTTP 服务端。
