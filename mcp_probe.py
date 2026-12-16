@@ -3,7 +3,7 @@
 在项目目录运行：
     .\\.venv\\Scripts\\python.exe -X utf8 -B mcp_probe.py
 
-退出码 0 表示服务能启动、能握手，且 EXPECTED_TOOLS 里的工具都在。
+退出码 0 表示服务能启动、能握手、项目版本一致，且 EXPECTED_TOOLS 里的工具都在。
 """
 import asyncio
 import os
@@ -12,6 +12,8 @@ from pathlib import Path
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+
+from agile_version import VERSION
 
 SERVER = Path(__file__).resolve().with_name("agile_plm_mcp.py")
 
@@ -50,9 +52,15 @@ async def check():
     for name in names:
         print(f"  - {name}")
     print("服务提示：" + ("已随握手下发" if (startup.instructions or "").strip() else "未下发"))
+    server_version = startup.serverInfo.version
+    if server_version != VERSION:
+        print(f"版本不一致：服务握手返回 {server_version or '空'}，项目版本应为 {VERSION}。")
+        print("请确认 MCP 服务运行的是本项目最新文件，并重启客户端后重试。")
     if missing:
         print("缺少工具：" + "、".join(missing))
+    if server_version != VERSION or missing:
         return 1
+    print(f"版本核对通过：{VERSION}")
     print("自检通过：服务能启动、能握手、工具清单完整；没有调用工具，也没有打开浏览器。")
     return 0
 

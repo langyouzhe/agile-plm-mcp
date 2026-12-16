@@ -51,7 +51,9 @@ from mcp.types import ToolAnnotations
 from playwright.async_api import Error as BrowserError, async_playwright
 
 import agile_inbox as inbox
+import agile_lock
 import agile_tasks as tasks
+from agile_version import VERSION as PROJECT_VERSION
 
 # ---- 一次性配置 -----------------------------------------------------------
 # 登录地址、能不能改动 Agile 这些设置不会天天变，所以记在项目目录的 agile_config.json 里，
@@ -230,7 +232,6 @@ FIELD_JS = """e => {
           disabled: !!e.disabled || e.getAttribute('aria-disabled') === 'true', name: e.name || '', id: e.id || ''};
 }"""
 
-lock = asyncio.Lock()
 PENDING = {}  # 确认令牌 -> {"kind", "payload", "extra", "expires"}
 
 
@@ -483,6 +484,26 @@ CDP_PORT = int(os.getenv("AGILE_CDP_PORT", "9333"))
 CDP_URL = f"http://127.0.0.1:{CDP_PORT}"
 
 
+class BrowserLock(agile_lock.ProcessLock):
+    """跨进程锁，被占用时转换成用户能看懂的提示。"""
+
+    async def __aenter__(self):
+        try:
+            return await super().__aenter__()
+        except agile_lock.LockBusy:
+            raise UserFacingError(
+                "另一个窗口或 AI 客户端正在操作 Agile。",
+                "请等当前操作结束再试，避免同时翻页或切换版本。",
+                "等待 Agile 浏览器操作锁超时") from None
+
+
+try:
+    LOCK_TIMEOUT = max(0.0, float(os.getenv("AGILE_LOCK_TIMEOUT", "3")))
+except ValueError:
+    LOCK_TIMEOUT = 3.0
+lock = BrowserLock(agile_lock.lock_path_for_port(CDP_PORT), timeout=LOCK_TIMEOUT)
+
+
 @asynccontextmanager
 async def lifetime(app):
     async with async_playwright() as driver:
@@ -509,6 +530,8 @@ async def lifetime(app):
 
 
 app = FastMCP("agile-plm", instructions=INSTRUCTIONS, lifespan=lifetime)
+# FastMCP 当前版本没有 version 参数；低层 Server 在握手时使用这个字段。
+app._mcp_server.version = PROJECT_VERSION
 
 
 def agile_page_frames(page):
@@ -3316,7 +3339,8 @@ async def query_workbench(ctx: Context, view: tasks.View = "overview", source: t
     source 可限定 notifications 通知、routings 工作流、assignments 个人任务。不限定用 all。
     keyword 搜索标题/编号/流程等，owner 只筛列表中显示的负责人。指定查到的 change_number
     可核对工单当前状态、变更负责人、截止日期和受影响料号；要看图纸同时传 drawings=true，
-    返回工单附件及料号对应修订版的候选附件名，不下载。offset 从 0 开始，limit 1~100，只截取明细。
+    返回工单附件及料号对应修订版的候选附件名，不下载。即使该单不在当前筛选结果中，
+    也会单独核对详情。offset 从 0 开始，limit 1~100，只截取明细。
     """
     number = change_number.strip().upper()
     if not 1 <= limit <= 100 or offset < 0:
@@ -3345,7 +3369,7 @@ async def query_workbench(ctx: Context, view: tasks.View = "overview", source: t
         result = dict(as_of=today.isoformat(), view=view, sources=reports, summary=counts,
                       rows=rows[offset:offset+limit], offset=offset, warnings=warnings,
                       next_offset=offset+limit if offset+limit < len(rows) else None)
-        if number and rows:
+        if number:
             detail = result["change_detail"] = await workbench_detail(context, number, drawings)
             if detail["status"] != OK:
                 warnings.extend(detail["issues"])
@@ -3370,7 +3394,9 @@ async def query_workbench(ctx: Context, view: tasks.View = "overview", source: t
             say += f"{number} 的当前流程状态为「{result['change_detail']['workflow_status']}」。"
         if result["next_offset"] is not None:
             say += f"本次列出第 {offset+1} 至 {offset+len(result['rows'])} 条。"
-        result["status"] = status if status != OK or rows or counts.get("open_now") else NO_RECORDS
+        detail_ok = result.get("change_detail", {}).get("status") == OK
+        result["status"] = (status if status != OK or rows or counts.get("open_now") or detail_ok
+                            else NO_RECORDS)
         return user_view(result, say + "".join(warnings),
                          "请核对未读全的部分后重查。" if status != OK else
                          "通知与待办分开说明。需要详情可按工单号查料号和图纸。")
@@ -3721,7 +3747,9 @@ async def start():
 
 
 if __name__ == "__main__":
-    if "--setup" in sys.argv:
+    if "--version" in sys.argv or "-V" in sys.argv:
+        print(f"agile-plm {PROJECT_VERSION}")
+    elif "--setup" in sys.argv:
         setup()
     elif "--start" in sys.argv:
         try:

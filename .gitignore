@@ -14,3 +14,6 @@ tmp/
 pip-metadata-*/
 pip-unpack-*/
 agile-mcp-config.json
+
+# 跨进程操作锁在用户目录不可写时的后备位置
+.agile-locks/

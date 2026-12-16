@@ -582,11 +582,43 @@ async def workbench_checks(page, load, client, call):
             check("重复页或总数不符不报完整 "+fault, partial["status"] == "incomplete" and
                   partial["summary"]["matched"] == 9 and partial["warnings"], partial)
         check("没有单号不展开图纸", "__error__" in await query(drawings=True))
+        async def fake_detail(context, number, drawings):
+            return {"change_number": number, "status": "ok", "issues": [], "items": [],
+                    "workflow_status": "Approved"}
+
+        with patch.object(server, "workbench_detail", fake_detail):
+            outside = await query(view="approvals", change_number="DA-102")
+        check("单号不在当前筛选结果时仍核对详情",
+              outside.get("change_detail", {}).get("change_number") == "DA-102"
+              and outside.get("status") == "ok", outside)
         check("无效分页参数拒绝", "__error__" in await query(limit=0))
         check("只认完整的待审批动作", server.tasks.classify("routings",
               {"action":"Not Awaiting Approval", "status":"Review"}) == "unknown")
         check("跨年中文日期与错误月日", str(server.tasks.day("2027年1月1日")) == "2027-01-01"
               and server.tasks.day("13/01/2026") is None)
+
+
+async def lock_checks():
+    import tempfile
+    import agile_lock
+    import agile_version
+    check("MCP 服务版本使用项目版本", server.app._mcp_server.version == agile_version.VERSION)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "browser.lock"
+        first = agile_lock.ProcessLock(path, timeout=0.2, poll=0.05)
+        second = agile_lock.ProcessLock(path, timeout=0.2, poll=0.05)
+        async with first:
+            busy = False
+            try:
+                async with second:
+                    pass
+            except agile_lock.LockBusy:
+                busy = True
+        check("跨进程锁阻止第二个实例同时操作", busy)
+        got = False
+        async with agile_lock.ProcessLock(path, timeout=0.5, poll=0.05):
+            got = True
+        check("释放后可以重新获取操作锁", got)
 
 
 async def main():
@@ -603,6 +635,7 @@ async def main():
             return 0
         return original_write(path, *args, **kwargs)
 
+    await lock_checks()
     with patch.object(server, "pick_table", fixture_pick), patch.object(Path, "write_text", fixture_write):
         await run_checks()
 

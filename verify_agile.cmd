@@ -15,8 +15,11 @@ set "status=0"
 if "%mode%"=="--interactive" echo 正在准备 Agile 助手，请稍候……
 
 if not exist "%runtime%" goto install
-"%runtime%" -c "import mcp, playwright.async_api" >nul 2>&1
+"%runtime%" -X utf8 -B check_env.py
 if not errorlevel 1 goto configured
+echo.
+echo 已安装的查询组件缺失或版本不符，正在自动更新……
+goto dependencies
 
 :install
 echo.
@@ -45,6 +48,9 @@ if not exist "%runtime%" goto install_failed
 :dependencies
 echo 正在安装组件，请等待安装结果……
 "%runtime%" -m pip install --disable-pip-version-check -r requirements.txt
+if errorlevel 1 goto install_failed
+echo 正在核对运行环境……
+"%runtime%" -X utf8 -B check_env.py
 if errorlevel 1 goto install_failed
 
 :configured
