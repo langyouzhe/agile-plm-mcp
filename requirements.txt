@@ -1,2 +1,4 @@
 mcp==1.30.0
 playwright==1.65.3
+pypdfium2==5.16.0
+pillow==13.0.0

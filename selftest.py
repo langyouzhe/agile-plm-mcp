@@ -7,6 +7,7 @@
 """
 import asyncio
 import json
+import json
 import os
 import subprocess
 import sys
@@ -54,7 +55,7 @@ def check(name, condition, detail=""):
 
 
 # ---- 夹具 1：料号详情页（读功能）------------------------------------------
-ITEM_HTML = """<!doctype html><html><body>
+ITEM_HTML = """<!doctype html><html><meta charset="utf-8"><body>
 <h1>TEST-01</h1>
 <div>Rev:</div><div><select id="revSelectName" onchange="render()">
 <option value="A">A</option><option value="B">B</option><option value="C">C</option>
@@ -65,6 +66,7 @@ ITEM_HTML = """<!doctype html><html><body>
 <a href="#" id="attachTab" onclick="show('attach');return false">Attachments (0)</a>
 <a href="#" id="changesTab" onclick="show('changes');return false">Changes (0)</a>
 <a href="#" id="whereTab" onclick="show('whereused');return false">Where Used (0)</a>
+<a href="#" onclick="show('bom');return false">BOM (2)</a>
 </div>
 <section role="tabpanel" id="panel"></section>
 <script>
@@ -100,7 +102,16 @@ function render(){
   document.getElementById('changesTab').textContent = 'Changes (' + d.changes.length + ')';
   document.getElementById('whereTab').textContent = 'Where Used (' + d.where.length + ')';
   const panel = document.getElementById('panel');
-  if (current === 'title') { panel.innerHTML = '<p>Title Block</p>'; return; }
+  if (current === 'title') {
+    panel.innerHTML = '<dl><dt>Description:</dt><dd>支架</dd><dt>Long Description:</dt>'
+      + '<dd>测试支架 ' + rev() + '</dd><dt>材质：</dt><dd>ABS</dd></dl>';
+    return;
+  }
+  if (current === 'bom') {
+    panel.innerHTML = table(['Item Number','Item Type','Quantity','Unit','Material'],
+      [['RAW-1','Raw Material','0.3','kg','ABS'],['P-1','Part','2','ea','Steel']]);
+    return;
+  }
   if (current === 'attach') {
     if (d.mode === 'badheader') { panel.innerHTML = table(['Document','Size'], [['D1.pdf','10KB']]); return; }
     if (d.mode === 'nested') {
@@ -153,6 +164,7 @@ function render(){
       return;
     }
     let html = table(['File Name','File Version'], d.attach);
+    if (rev() === 'A') html = html.replace('A1.pdf', '<a href="/A1.pdf">A1.pdf</a>');
     if (d.mode === 'repeat') html += '<button onclick="render()">Next page</button>';
     panel.innerHTML = html;
     return;
@@ -667,6 +679,48 @@ async def run_checks():
 
         async with create_connected_server_and_client_session(server.app) as client:
             await client.call_tool("use_fixture", {})
+
+            print("\n[0] 描述、下级 BOM 和 PDF 图纸")
+            await page.set_content('<p>Material: ABS</p><p>R12</p><p>Notes: Deburr</p>'
+                                   '<p style="break-before:page">Page Two</p>')
+            drawing = await page.pdf()
+            await page.route("**/A1.pdf", lambda route: route.fulfill(
+                content_type="application/pdf", body=drawing,
+                headers={"Content-Disposition": 'attachment; filename="A1.pdf"'}))
+            await load(ITEM_HTML)
+            args = {"item_number": "TEST-01", "revision": "B"}
+            details = await call(client, "read_item_details", args)
+            check("按版次读取详细描述和材质", details.get("fields", {}).get("long_description") == "测试支架 B"
+                  and details["fields"]["material"] == "ABS", details)
+            bom = await call(client, "list_item_bom", args)
+            check("保留全部子件，仅标记明确的原材料", len(bom.get("rows", [])) == 2
+                  and bom["raw_materials"] == [bom["rows"][0]] and bom["count_verified"], bom)
+            args["revision"] = "A"
+            ambiguous = await call(client, "read_drawing_pdf", args)
+            check("多份 PDF 不自动选择", "A1.pdf" in ambiguous.get("__error__", ""), ambiguous)
+            args["filename"] = "A1.pdf"
+            downloads = []
+            read_bytes = Path.read_bytes
+
+            def record_read(path):
+                downloads.append(path)
+                return read_bytes(path)
+
+            with patch.object(Path, "read_bytes", record_read):
+                answer = await client.call_tool("read_drawing_pdf", args)
+            check("返回图纸和文字", not answer.isError and answer.content[-1].type == "image",
+                  answer.content[0].text[:300])
+            if not answer.isError:
+                result = json.loads(answer.content[0].text)
+                check("尺寸、材质、要求和总页数", "R12" in result["dimensions"] and result["materials"]
+                      and result["technical_requirements"] and result["pages"] == 2, result)
+                check("下载文件已删除", downloads and not downloads[0].exists())
+            invalid = await call(client, "read_drawing_pdf", dict(args, page=3))
+            check("拒绝越界页码", "2 页" in invalid.get("__error__", ""), invalid)
+            second = await client.call_tool("read_drawing_pdf", dict(args, page=2))
+            check("只返回选中页及对应的附件版次", not second.isError
+                  and "Page Two" in second.content[0].text and "R12" not in second.content[0].text
+                  and json.loads(second.content[0].text)["file_version"] == "1")
 
             print("\n[1] 附件四态")
             with patch.object(sys, "stderr") as broken_log:
