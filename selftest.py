@@ -7,12 +7,11 @@
 """
 import asyncio
 import json
-import json
 import os
 import subprocess
 import sys
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 # 自测使用固定配置，避免继承实际站点、字段规则和审计日志路径。
 for name in list(os.environ):
@@ -164,7 +163,7 @@ function render(){
       return;
     }
     let html = table(['File Name','File Version'], d.attach);
-    if (rev() === 'A') html = html.replace('A1.pdf', '<a href="/A1.pdf">A1.pdf</a>');
+    if (rev() === 'A') html = html.replace('A1.pdf', '<a href="/A1.pdf" onclick="void 0">A1.pdf</a>');
     if (d.mode === 'repeat') html += '<button onclick="render()">Next page</button>';
     panel.innerHTML = html;
     return;
@@ -652,6 +651,75 @@ async def main():
         await run_checks()
 
 
+async def spec_checks(client, call, load, page):
+    # 用真实 Edge 页面模拟双搜索框、普通单元格表头、六条 BOM 及两种材料来源。
+    fixture = ITEM_HTML.replace("BOM (2)", "BOM （6）").replace(
+        '<input type="text" name="quickSearch"', """<input name="searchText">
+        <input onkeydown="if(event.key==='Enter'){document.querySelector('h1').innerText=this.value;
+          window.lookups=(window.lookups||0)+1;show('title')}" type="text" name="quickSearch" """)
+    start = fixture.index("    panel.innerHTML = table(['Item Number'")
+    end = fixture.index("    return;", start)
+    fixture = fixture[:start] + """
+    const spec = document.querySelector('h1').innerText==='TRACE-1';
+    panel.innerHTML = table([], [
+      ['Item No.','Item Type','Item Description','Qty.','Rev'],
+      ['RAW-1','Raw Material','TPE red','1','A'],
+      ['PACK','Raw Material','Packaging film','1','A'],
+      ['INS','Document','Mechanical Specification inspection','1','A'],
+      ['PROC','Document','工艺文件','1','A'],
+      ['BOLT','Part','Screw','2','B'],
+      ['SPEC-1','Document',spec?'Mechanical Specification':'Other','1','A']
+    ]).replace('<tr></tr>','');
+""" + fixture[end:]
+    fixture = fixture.replace("count:2, attach:[['A1.pdf','1'],['common.pdf','1']]", "count:1, attach:[['A1.pdf','1']]")
+    await load(fixture)
+    bom = await call(client, "list_item_bom", {"item_number": "TRACE-1"})
+    check("双搜索框定位全局框，普通表头与六行 BOM", len(bom.get("rows") or []) == 6
+          and bom["count_verified"] and len(bom["raw_materials"]) == 1, bom)
+    traced = await call(client, "resolve_item_material", {"item_number": "TRACE-1"})
+    check("排除包装工艺检验，保留材料差异与 PDF 页码", traced.get("conflict")
+          and set(traced["material"]) == {"ABS", "TPE red"}
+          and any(hit.get("page") == 1 and hit["item_number"] == "SPEC-1"
+                  and hit["field"] == "material" for hit in traced["sources"]), traced)
+    numbers = [f"FIX-{i:02}" for i in range(35)]
+    batch = {"item_numbers": "\n".join(numbers)}
+    await page.evaluate("window.lookups=0")
+    progress = []
+
+    async def report(done, total, message):
+        progress.append((done, total))
+
+    response = await client.call_tool("batch_get_item_specs", batch, progress_callback=report)
+    first = response.structuredContent
+    check("批量 35 个料号，按输入顺序返回", first and [r["item_number"] for r in first["rows"]] == numbers
+          and not first["failed"] and await page.evaluate("window.lookups") == 35, response.content[0].text[:250])
+    check("报告首尾进度", (0, 35) in progress and (35, 35) in progress, progress[:3])
+    again = await call(client, "batch_get_item_specs", batch)
+    check("重复批次不再搜索", again.get("cached") == 35 and await page.evaluate("window.lookups") == 35)
+    print("模拟站点 35 项用时", first["elapsed_seconds"], "复用耗时", again["elapsed_seconds"])
+    await call(client, "clear_spec_cache", {})
+    original = server.resolve_spec
+    calls = []
+
+    async def unreliable(context, cache, number, revision, trace):
+        calls.append(number)
+        if number == numbers[0] and calls.count(number) == 1 or number == numbers[1]:
+            raise server.Unreadable("模拟失败")
+        return await original(context, cache, number, revision, trace)
+
+    small = {"item_numbers": numbers[:3]}
+    with patch.object(server, "resolve_spec", unreliable):
+        partial = await call(client, "batch_get_item_specs", small)
+    check("自动重试、失败跳过", partial["failed"] == 1 and calls == [numbers[0]]*2+[numbers[1]]*2+[numbers[2]])
+    resumed = await call(client, "batch_get_item_specs", small)
+    check("仅补查失败项", resumed["cached"] == 2 and resumed["failed"] == 0)
+    await page.context.add_cookies([{"name": "JSESSIONID", "value": "fixture-two", "url": server.LOGIN}])
+    new_session = await call(client, "batch_get_item_specs", small)
+    check("登录会话变化清除旧结果", new_session["cached"] == 0)
+    changed = await call(client, "batch_get_item_specs", dict(small, revision="B"))
+    check("不同版次不复用", changed["cached"] == 0 and all(r["revision"] == "B" for r in changed["rows"]))
+
+
 async def run_checks():
     async with async_playwright() as driver:
         browser = await driver.chromium.launch(channel="msedge", headless=True)
@@ -721,6 +789,25 @@ async def run_checks():
             check("只返回选中页及对应的附件版次", not second.isError
                   and "Page Two" in second.content[0].text and "R12" not in second.content[0].text
                   and json.loads(second.content[0].text)["file_version"] == "1")
+
+            entire = await client.call_tool("read_drawing_pdf", dict(args, page=0))
+            whole = json.loads(entire.content[0].text)
+            check("多页共享一次下载", whole["cached"] and len(whole["page_results"]) == 2
+                  and len(entire.content) == 1 and json.loads(second.content[0].text)["cached"])
+            crop = await client.call_tool("read_drawing_pdf", dict(args, region_text="Material: ABS", release=True))
+            check("按材料原文定位局部截图", not crop.isError and "crop_pixels" in crop.content[0].text
+                  and crop.content[-1].type == "image", crop.content[0].text[:500])
+            # 静态链接走本机模拟响应，绝不向实际站点发请求。
+            await load(ITEM_HTML.replace(' onclick="void 0"', ''))
+            response = AsyncMock(status=200, headers={})
+            response.body.return_value = drawing
+            with patch.object(context.request, "get", return_value=response) as get:
+                await client.call_tool("read_drawing_pdf", dict(args, page=0))
+                await client.call_tool("read_drawing_pdf", dict(args, page=2, include_image=False))
+                check("释放后重读，静态 PDF 两次查询只取一次", get.await_count == 1 and response.dispose.await_count == 1)
+                await client.call_tool("read_drawing_pdf", dict(args, refresh=True, include_image=False))
+                check("强制刷新 PDF", get.await_count == 2)
+            await spec_checks(client, call, load, page)
 
             print("\n[1] 附件四态")
             with patch.object(sys, "stderr") as broken_log:
