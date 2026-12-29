@@ -31,6 +31,7 @@ import asyncio
 import functools
 import hashlib
 import html
+import inspect
 import json
 import os
 import re
@@ -51,6 +52,8 @@ from mcp.types import ToolAnnotations
 from playwright.async_api import Error as BrowserError, async_playwright
 
 import agile_specs as specs
+import agile_edge as edge
+import agile_manufacturers as mfr
 import agile_inbox as inbox
 import agile_lock
 import agile_tasks as tasks
@@ -61,6 +64,8 @@ from agile_version import VERSION as PROJECT_VERSION
 # 第一次设完就不再问。环境变量优先于配置文件 —— 在 MCP 客户端里写死的值不会被配置文件覆盖。
 CONFIG_PATH = Path(__file__).resolve().parent / "agile_config.json"
 CONFIG_KEYS = {
+    "edge_path": "AGILE_EDGE_PATH",
+    "cdp_port": "AGILE_CDP_PORT",
     "login_url": "AGILE_LOGIN_URL",
     "write_env": "AGILE_WRITE_ENV",
     "test_hosts": "AGILE_TEST_HOSTS",
@@ -187,6 +192,7 @@ STATUS_LABELS = env_labels("AGILE_STATUS_LABELS",
 # 而且表头行与数据行分属两张独立的表，中间可能夹着布局空表。
 # 用「一行里至少两个单元格像列名」来认出这种表头，避免把普通数据行误认成表头。
 HEADER_HINTS = (
+    {name.casefold() for names in mfr.LABELS.values() for name in names} |
     ATTACH_NAME | ATTACH_VERSION | CHANGE_ANCHORS | WHERE_USED_ANCHORS | AFFECTED_ANCHORS | BOM_HEADERS | {
         "item type", "item description", "find num", "数量", "物料类型", "描述", "单位",
         "description", "file description", "size", "file size", "type", "file type",
@@ -255,6 +261,8 @@ INSTRUCTIONS = """
 - 工具返回里的 `for_user` 是已经写好的人话，直接念或稍加润色即可；`next_step` 是建议的下一步。
 
 【做事方式】
+- 用户说已登录时，先直接查询或用 open_agile(reuse_only=true) 复用现有窗口。连接失败要说明原因，勿反复开窗。
+- 查原厂、采购替代件、首选供应商及原厂料号时用 list_item_manufacturers。物料和原厂零件生命周期分开列。
 - 多料号规格清单用 batch_get_item_specs，材料追溯用 resolve_item_material。说明缓存时间、缺失和冲突。
   追溯会读规格附件，仅查标题栏时关闭 trace。核对参数时按来源文件和页码传 region_text 读局部。
 - 查详细描述用 read_item_details，下级和原材料用 list_item_bom。未标明类别时不能断言没有原材料。
@@ -491,7 +499,7 @@ def write_gate():
 PROFILE_DIR = Path(os.getenv("AGILE_PROFILE_DIR",
                              str(Path(__file__).resolve().parent / ".edge-profile")))
 HANDOFF_PATH = Path(__file__).resolve().parent / "给AI的交接文字.txt"
-CDP_PORT = int(os.getenv("AGILE_CDP_PORT", "9333"))
+CDP_PORT = edge.configured_port(PROFILE_DIR)
 CDP_URL = f"http://127.0.0.1:{CDP_PORT}"
 
 
@@ -606,118 +614,163 @@ def agile_url(url):
                 and login.port in (None, 80) and address.port in (None, 443)))
 
 
-async def attach_existing(driver):
-    """接到启动器已经打开的 Agile 窗口上。接不上就返回 None，不算错误。
+def require_edge():
+    path = edge.edge_path()
+    if path:
+        return path
+    if os.getenv("AGILE_EDGE_PATH", "").strip():
+        raise UserFacingError("指定的 Edge 路径无效。", "请检查 msedge.exe 的完整路径，或清除自定义路径后自动检测。")
+    raise UserFacingError("没有找到 Microsoft Edge。", "请安装 Edge，或在助手设置中指定 msedge.exe 的完整路径。")
 
-    窗口是同事的，AI 只是借用 —— 所以后面任何收尾都只断连接，不关窗口。
-    """
+
+def network_error():
+    return UserFacingError("Edge 已打开，但无法载入 Agile 站点。",
+                           "请核对登录地址和公司网络，恢复后刷新专用窗口再连接。")
+
+
+async def attach_existing(driver):
+    """Only reuse a local Edge session that contains the configured site."""
+    port = urlsplit(CDP_URL).port
+    if not port:
+        raise UserFacingError("助手的本机连接端口无效。", "请设置 1 到 65535 之间的端口号。")
     try:
         browser = await driver.chromium.connect_over_cdp(CDP_URL, timeout=4000)
     except (BrowserError, asyncio.TimeoutError):
+        if edge.port_open(port):
+            raise UserFacingError("本机端口已被占用，未连接到可用的 Edge。",
+                                  "请核对助手与专用 Edge 的端口。未重复启动窗口。") from None
         return None
-    contexts = [c for c in browser.contexts if any(agile_url(p.url) for p in c.pages)]
-    if len(contexts) != 1:
-        raise UserFacingError("本机连接端口上没有找到唯一的 Agile 窗口。",
-                             "请在助手启动的 Edge 中打开已配置的 Agile 地址，再重试。")
-    return browser, contexts[0]
+
+    try:
+        contexts = [c for c in browser.contexts if any(agile_url(p.url) for p in c.pages)]
+        if len(contexts) > 1:
+            ready = [c for c in contexts if await workspace_ready(c)]
+            if len(ready) == 1:
+                return browser, ready[0]
+        if len(contexts) == 1:
+            return browser, contexts[0]
+        if not contexts:
+            raise UserFacingError("已连接 Edge，未找到配置站点的 Agile 页面。",
+                                  "请在助手专用窗口打开已配置的 Agile 地址，检查网络后重试。未另开窗口。")
+        raise UserFacingError("有多个 Agile 会话，无法确定使用哪个账号。",
+                              "请只保留一个目标站点的登录会话。")
+    except BaseException:
+        with suppress(BrowserError):
+            await browser.close()
+        raise
 
 
 async def launch_persistent(driver):
-    """打开用固定配置目录的 Edge 窗口。登录状态存在磁盘上，下次打开不用重新登录。
-
-    窗口开着调试端口，AI 那边才能接到同一个窗口上干活。
-    同一个配置目录同时只能被一个 Edge 进程占用 —— 那种情况要给出人话提示，
-    而不是甩一段英文报错。
-    """
-    PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+    exe = require_edge()
     try:
+        PROFILE_DIR.mkdir(parents=True, exist_ok=True)
         return await driver.chromium.launch_persistent_context(
-            str(PROFILE_DIR), channel="msedge", headless=False, accept_downloads=True,
+            str(PROFILE_DIR), executable_path=exe, headless=False, accept_downloads=True,
             args=[f"--remote-debugging-port={CDP_PORT}",
-                  "--remote-allow-origins=http://127.0.0.1"])
-    except BrowserError as exc:
-        text = str(exc)
-        if "lock" in text.lower() or "already" in text.lower() or "in use" in text.lower():
-            raise UserFacingError(
-                "Agile 窗口已经开着一个了，不能同时开两个。",
-                "请把已经打开的 Agile 窗口关掉，再让我试一次。",
-                f"配置目录被占用：{text[:160]}") from None
-        raise UserFacingError(
-            "Agile 窗口没能打开。",
-            "请把已经打开的 Agile 窗口都关掉，再让我试一次；如果还是不行，请反馈给维护者。",
-            f"启动浏览器失败：{text[:160]}") from None
+                  "--remote-debugging-address=127.0.0.1", "--disable-popup-blocking"])
+    except (BrowserError, OSError) as exc:
+        raise UserFacingError(*edge.launch_error(exc)) from None
+
+
+async def connection_status(context, *, reused, attached=False, wait=5):
+    # 登录成功可能另开主窗口。等它就绪，避免把自动登录中的跳转报成需要重新登录。
+    deadline = time.monotonic() + wait
+    while True:
+        pages = [p for p in context.pages if agile_url(p.url)]
+        states = [await page_state(p) for p in pages]
+        if "workspace" in states:
+            status, message, hint = "ready", "已连接 Agile 工作区，可以查询。", "可以查原厂信息、个人待办或料号。"
+            break
+        if not pages and any(p.url.startswith(("chrome-error:", "edge-error:")) for p in context.pages):
+            raise network_error()
+        if time.monotonic() >= deadline:
+            if "login" in states:
+                status, message, hint = "login_required", "Agile 还没登录。", "请在已打开的专用窗口登录。"
+            else:
+                status, message = "not_ready", "已连接 Edge，尚未识别到 Agile 工作区。"
+                hint = "请检查公司网络、页面加载和登录跳转，稍后重新连接。"
+            break
+        await asyncio.sleep(.25)
+    return user_view(dict(opened=True, already_open=reused, attached=attached,
+                          logged_in=status == "ready", connection_status=status), message, hint)
+
+
+async def connect_workspace(state, *, reuse_only=False):
+    if not HOST:
+        raise UserFacingError("Agile 登录地址尚未配置或无效。", "请先运行助手设置，填写完整的登录网址。")
+    context = state.get("context")
+    browser = state.get("attached")
+    if context and context.pages and (browser is None or browser.is_connected()):
+        if any(agile_url(p.url) for p in context.pages):
+            return await connection_status(context, reused=True, attached=browser is not None)
+        if not reuse_only and state.get("persistent") is context:
+            return await navigate_login(context, reused=True)
+        raise UserFacingError("专用窗口里的 Agile 页面已关闭。", "请在原窗口重新打开 Agile 再连接。")
+    if state.get("spec_cache"):
+        state.pop("spec_cache").clear()
+    if browser is not None:
+        with suppress(BrowserError):
+            await browser.close()
+    if state.get("persistent") is not None:
+        with suppress(BrowserError):
+            await state["persistent"].close()
+    state.update(context=None, persistent=None, attached=None)
+    existing = await attach_existing(state["driver"])
+    if existing:
+        browser, context = existing
+        state.update(context=context, attached=browser)
+        return await connection_status(context, reused=True, attached=True)
+    if reuse_only:
+        raise UserFacingError("未发现可连接的 Agile 专用窗口，未另开窗口。",
+                              "普通 Edge 未开放连接时无法直接接管。请使用「启动助手.cmd」登录，或核对专用窗口端口。")
+    context = await launch_persistent(state["driver"])
+    state.update(context=context, persistent=context)
+    if any(agile_url(p.url) for p in context.pages):
+        return await connection_status(context, reused=False)
+    return await navigate_login(context, reused=False)
+
+
+async def navigate_login(context, reused):
+    page = next((p for p in context.pages if p.url == "about:blank"), None) or await context.new_page()
+    try:
+        response = await page.goto(LOGIN, wait_until="domcontentloaded", timeout=45000)
+    except (BrowserError, asyncio.TimeoutError):
+        if not await workspace_ready(context):
+            raise network_error() from None
+    else:
+        if response and response.status >= 400:
+            raise UserFacingError("Agile 站点返回错误，未能打开登录页。",
+                                  "请核对登录地址、访问权限及服务是否可用。")
+    return await connection_status(context, reused=reused)
 
 
 @app.tool()
 @human
-async def open_agile(ctx: Context) -> dict[str, object]:
-    """打开专用的 Agile 窗口，等用户本人登录。
-
-    什么时候用：用户说"打开 Agile""登录一下""开始吧"，或者别的工具提示还没登录时。
-    登录必须由用户本人完成，本工具不接触账号密码。
-    登录状态会记住，同事不用每次都重新登录。
-
-    如果同事已经双击启动程序开好了窗口，本工具会直接接到那个窗口上，不会另开一个，
-    也不会把那个窗口关掉。"""
+async def open_agile(ctx: Context, reuse_only: bool = False) -> dict[str, object]:
+    """打开或复用专用 Edge，优先连接已登录的 Agile 窗口。请用户本人登录，不接触账号密码。
+    用户已手动登录时设 reuse_only=true，只尝试复用，不新开窗口。普通 Edge 如未开启本机连接，无法直接接管。"""
     async with lock:
+        return await connect_workspace(ctx.request_context.lifespan_context, reuse_only=reuse_only)
+
+
+def browser_query(fn):
+    """A new MCP client can use a logged-in window directly. Never launch on a query."""
+    signature = inspect.signature(fn)
+
+    @human
+    @functools.wraps(fn)
+    async def wrapper(*args, **kwargs):
+        ctx = signature.bind(*args, **kwargs).arguments["ctx"]
         state = ctx.request_context.lifespan_context
-        if state["context"] and state["context"].pages:
-            ready = await workspace_ready(state["context"])
-            return user_view(
-                {"opened": True, "already_open": True, "logged_in": ready},
-                "Agile 工作区已就绪。" if ready else "Agile 窗口已打开，正在等待工作区。",
-                "可以查个人待办、工单或料号。" if ready else "请在助手窗口完成登录并等待首页显示。")
-        if not HOST:
-            raise UserFacingError(
-                "这个助手还没配置 Agile 的登录地址。",
-                "请联系管理员完成配置（需要填入 Agile 登录页地址）。",
-                "环境变量 AGILE_LOGIN_URL 未设置或不是 http(s) 地址")
-
-        # 优先接上启动器已经打开的窗口 —— 那是同事的窗口，只借用，不关。
-        attached = await attach_existing(state["driver"])
-        if attached is not None:
-            browser, context = attached
-            state["attached"] = browser
-            state["context"] = context
-            logged_in = await workspace_ready(context)
-            if logged_in:
-                return user_view(
-                    {"opened": True, "already_open": True, "attached": True, "logged_in": True},
-                    "我接到你已经打开的 Agile 窗口了，而且已经是登录好的状态。",
-                    "窗口一直开着，你能看到我在做什么。直接问用户要做什么。")
-            return user_view(
-                {"opened": True, "already_open": True, "attached": True, "logged_in": False},
-                "我接到你已经打开的 Agile 窗口了，不过看起来还没登录完。",
-                "请用户在那个窗口里把登录做完，登录完告诉我一声。窗口不要关。")
-
-        # 接不上才自己开。标签页被手动关光后 pages 会变空，先收掉旧窗口，
-        # 否则会留下没人管的 Edge 进程。
-        if state["persistent"] is not None:
-            try:
-                await state["persistent"].close()
-            except BrowserError:
-                pass
-        if state["browser"] and state["browser"].is_connected():
-            await state["browser"].close()
-        state["browser"] = None
-        state["context"] = None
-        state["persistent"] = None
-
-        context = await launch_persistent(state["driver"])
-        state["persistent"] = context
-        state["context"] = context
-        page = context.pages[0] if context.pages else await context.new_page()
-        await page.goto(LOGIN, wait_until="domcontentloaded", timeout=45000)
-        logged_in = await workspace_ready(context)
-        if logged_in:
-            return user_view(
-                {"opened": True, "already_open": False, "logged_in": True},
-                "Agile 窗口打开了，而且你之前登录过，直接就是登录好的状态。",
-                "不用等用户登录，直接问用户要做什么。")
-        return user_view(
-            {"opened": True, "already_open": False, "logged_in": False},
-            "Agile 窗口已经打开了。请在里面登录，登录完跟我说一声。",
-            "等用户说登录好了，再继续后面的操作。")
+        context = state.get("context")
+        attached = state.get("attached")
+        if not context or not context.pages or (attached and not attached.is_connected()):
+            async with lock:
+                status = await connect_workspace(state, reuse_only=True)
+            if not status["logged_in"]:
+                raise UserFacingError(status["for_user"], status["next_step"])
+        return await fn(*args, **kwargs)
+    return wrapper
 
 
 def session(ctx):
@@ -1413,7 +1466,7 @@ async def collect_attachments(context, number, report_progress=None):
 
 
 @app.tool(annotations=ToolAnnotations(readOnlyHint=True))
-@human
+@browser_query
 async def list_revision_attachments(item_number: str, ctx: Context) -> dict[str, object]:
     """查一个料号有哪些版本、每个版本挂了哪些图纸文件。
 
@@ -1454,7 +1507,7 @@ def index_attachments(record):
 
 
 @app.tool(annotations=ToolAnnotations(readOnlyHint=True))
-@human
+@browser_query
 async def compare_revision_attachments(item_number: str, revision_a: str, revision_b: str,
                                        ctx: Context) -> dict[str, object]:
     """比较同一个料号两个版本的图纸，列出新增、删除和升版的文件。
@@ -1609,7 +1662,7 @@ def tab_result_view(result, what, number):
 
 
 @app.tool(annotations=ToolAnnotations(readOnlyHint=True))
-@human
+@browser_query
 async def list_revision_changes(item_number: str, revision: str, ctx: Context) -> dict[str, object]:
     """查某个版本关联了哪些变更单（工程变更单 / ECO / IV 单）。
 
@@ -1625,7 +1678,7 @@ async def list_revision_changes(item_number: str, revision: str, ctx: Context) -
 
 
 @app.tool(annotations=ToolAnnotations(readOnlyHint=True))
-@human
+@browser_query
 async def list_where_used(item_number: str, revision: str, ctx: Context) -> dict[str, object]:
     """查这个零件被用在哪些上级装配里。
 
@@ -1642,7 +1695,7 @@ async def list_where_used(item_number: str, revision: str, ctx: Context) -> dict
 
 
 @app.tool(annotations=ToolAnnotations(readOnlyHint=True))
-@human
+@browser_query
 async def read_item_details(item_number: str, ctx: Context, revision: str = "") -> dict[str, object]:
     """读取物料标题栏中的描述、详细描述、材质及类型。版次留空表示当前选中版。"""
     number = require_item(item_number)
@@ -1696,7 +1749,7 @@ async def item_option(context, number, revision):
 
 
 @app.tool(annotations=ToolAnnotations(readOnlyHint=True))
-@human
+@browser_query
 async def list_item_bom(item_number: str, ctx: Context, revision: str = "") -> dict[str, object]:
     """按料号和版次查第一层 BOM、数量、单位、材质及明确标注的原材料行。留空用当前版。"""
     number = require_item(item_number)
@@ -1712,6 +1765,130 @@ async def list_item_bom(item_number: str, ctx: Context, revision: str = "") -> d
         result["for_user"] += (f"其中 {len(result['raw_materials'])} 行的类别明确标为原材料。"
                                if columns else "未识别到类别列，无法判断哪些子件是原材料。")
     return result
+
+
+async def manufacturer_rows(frame, result):
+    """Use the verified TreeGrid pager on Agile and the standard table reader on simpler layouts."""
+    deadline = time.monotonic() + 10
+    grid = frame.locator("#ITEMTABLE_MANUFACTURERS:visible")
+    if await frame.locator("#rightpanecontent").count():
+        # Avoid scanning every bookmark table while the actual grid is still loading.
+        with suppress(BrowserError):
+            await grid.wait_for(state="visible", timeout=3000)
+    while True:
+        if await grid.count():
+            try:
+                records = await inbox.read_grid(await grid.element_handle(timeout=3000), result)
+            except inbox.Unverified as exc:
+                raise Incomplete(str(exc)) from None
+            break
+        matches = []
+        for table, headers, _ in await visible_tables(frame):
+            if any(mfr.ALIASES.get(mfr.key(h)) in ("manufacturer", "manufacturer_part_number") for h in headers):
+                matches.append((table, headers))
+        if len(matches) > 1:
+            raise Unreadable("发现多个制造商表格。")
+        if matches:
+            table, headers = matches[0]
+            mfr.columns(headers)  # refuse duplicate columns before converting rows to dictionaries
+            values, pages, _ = await read_all_pages(frame, table, len(headers))
+            result.update(columns=headers, pages_read=pages, declared_rows=await row_total_hint(frame))
+            records = [dict(zip(headers, row)) for row in values]
+            break
+        if time.monotonic() >= deadline:
+            raise Unreadable("未识别制造商列表，请检查表头或查看权限。")
+        await asyncio.sleep(.25)
+    verify_row_count(result, len(records))
+    mapping = mfr.columns(result["columns"])
+    if not {"manufacturer", "manufacturer_part_number"}.intersection(mapping):
+        raise Unreadable("缺少制造商和原厂料号列。")
+    result["source_columns"] = mapping
+    rows = [mfr.normalize(row, mapping) for row in records]
+    if any(not (row["manufacturer"] or row["manufacturer_part_number"]) for row in rows):
+        raise Incomplete("有行无法识别原厂名称和料号。")
+    return rows
+
+
+async def read_manufacturers(context, number, revision):
+    result = dict(item_number=number, revision=None, item_lifecycle=None, status=READ_FAILED,
+                  pages_read=0, count_verified=False, declared_count=None, declared_rows=None,
+                  manufacturers=[], preferred_suppliers=[], warnings=[])
+    try:
+        option = await item_option(context, require_item(number), revision)
+        result["revision"] = option["label"]
+        frame, _ = await switch_revision(context, number, option)
+        # Returning from Manufacturers is asynchronous. Do not read lifecycle from a stale
+        # panel or accept an old manufacturer grid as the response to a second request.
+        await frame.locator("#ITEMTABLE_MANUFACTURERS").wait_for(state="hidden", timeout=12000)
+        if await frame.locator("#rightpanecontent").count():
+            await frame.locator("#rightpanecontent dt:visible").first.wait_for(timeout=12000)
+        deadline = time.monotonic() + 1.5
+        while True:
+            fields = await frame.evaluate(specs.TITLE_JS, mfr.ITEM_PHASE)
+            if fields.get("item_lifecycle") or time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(.2)
+        await verify_selection(context, frame, number, option)
+        result["item_lifecycle"] = fields.get("item_lifecycle")
+        if not result["item_lifecycle"]:
+            result["warnings"].append("标题栏未显示物料生命周期。")
+        label = await click_tab(frame, mfr.TAB, "制造商")
+        result.update(tab=label, declared_count=declared_count(label))
+        rows = await manufacturer_rows(frame, result)
+        await verify_selection(context, frame, number, option)
+        if not result["count_verified"]:
+            result["warnings"].append("页面未提供总数，仅列出读到的记录。")
+        if any(not row["manufacturer_description"] for row in rows):
+            result["warnings"].append("部分原厂规格描述未显示。")
+        result.update(manufacturers=rows, status=OK if rows else NO_RECORDS,
+                      preferred_suppliers=list(dict.fromkeys(
+                          row["preferred_supplier"] for row in rows if row["preferred_supplier"])))
+    except (Incomplete, Unreadable, UserFacingError, BrowserError, ValueError) as exc:
+        result["status"] = INCOMPLETE if isinstance(exc, Incomplete) else READ_FAILED
+        result["count_verified"] = False
+        result["reason"] = describe_error(exc)
+    return result
+
+
+@app.tool(annotations=ToolAnnotations(readOnlyHint=True))
+@browser_query
+async def list_item_manufacturers(item_numbers: list[str] | str, ctx: Context,
+                                  revision: str = "") -> dict[str, object]:
+    """单个或批量查询 Manufacturers（原厂及采购信息）。传料号、逐行文本或 1~100 个料号列表。
+    版次留空取页面选中版。列出原厂名称、原厂料号、原厂规格描述、供应商、首选状态、
+    首选供应商、物料生命周期及原厂零件生命周期。保留全部首选行，缺失项不可猜测。只读。"""
+    values = item_numbers.splitlines() if isinstance(item_numbers, str) else item_numbers
+    numbers = [v.strip() for v in values if v.strip()]
+    if not 1 <= len(numbers) <= 100:
+        raise UserFacingError("请提供 1 到 100 个料号。", "多个料号请逐行提供。")
+    context = session(ctx)
+    rows = []
+    for index, number in enumerate(numbers, 1):
+        async with lock:
+            if not await workspace_ready(context):
+                if not rows:
+                    raise UserFacingError("Agile 工作区尚未就绪。", "请先连接专用窗口并完成登录。")
+                rows.extend(dict(item_number=n, status=READ_FAILED, reason="登录或连接已中断。")
+                            for n in numbers[index-1:])
+                break
+            rows.append(await read_manufacturers(context, number, revision.strip()))
+        await ctx.report_progress(index, len(numbers), f"已核对 {index}/{len(numbers)} 个料号")
+    counts = Counter(row["status"] for row in rows)
+    failed = counts[READ_FAILED] + counts[INCOMPLETE]
+    status = INCOMPLETE if failed else OK
+    if counts[READ_FAILED] == len(rows):
+        status = READ_FAILED
+    if counts[NO_RECORDS] == len(rows):
+        status = NO_RECORDS
+    summary = (f"查询 {len(rows)} 个料号，{counts[OK]} 个有制造商记录，"
+               f"{counts[NO_RECORDS]} 个列表为空，{failed} 个未能核实。")
+    if len(rows) == 1 and counts[OK]:
+        summary += f"共 {len(rows[0]['manufacturers'])} 条原厂记录。"
+        if rows[0]["preferred_suppliers"]:
+            summary += "首选供应商有 " + "、".join(rows[0]["preferred_suppliers"]) + "。"
+    return user_view(dict(rows=rows, status=status, total=len(rows), failed=failed,
+                          ok=counts[OK], empty=counts[NO_RECORDS]), summary,
+                     "按料号和版次列出各原厂记录。保留多家首选供应商，缺失值和未核对的部分单独说明。")
 
 
 async def download_drawing(context, number, option, filename):
@@ -1822,7 +1999,7 @@ async def cached_pdf(context, cache, number, option, filename="", refresh=False)
 
 
 @app.tool(annotations=ToolAnnotations(readOnlyHint=True), structured_output=False)
-@human
+@browser_query
 async def read_drawing_pdf(item_number: str, ctx: Context, revision: str = "",
                            filename: str = "", page: int = 1, region_text: str = "",
                            include_image: bool = True, refresh: bool = False, release: bool = False):
@@ -1986,7 +2163,7 @@ async def run_specs(ctx, numbers, revision, trace, refresh, retries):
 
 
 @app.tool(annotations=ToolAnnotations(readOnlyHint=True))
-@human
+@browser_query
 async def batch_get_item_specs(item_numbers: list[str] | str, ctx: Context, revision: str = "",
                                trace: bool = True, refresh: bool = False, retries: int = 1) -> dict[str, object]:
     """一次查 1~100 个料号，接受列表或逐行文本。返回名称、规格、材料、版次、来源及冲突。
@@ -2000,7 +2177,7 @@ async def batch_get_item_specs(item_numbers: list[str] | str, ctx: Context, revi
 
 
 @app.tool(annotations=ToolAnnotations(readOnlyHint=True))
-@human
+@browser_query
 async def resolve_item_material(item_number: str, ctx: Context, revision: str = "",
                                 refresh: bool = False) -> dict[str, object]:
     """追溯标题栏、第一层 BOM 原料和 Mechanical Specification 的 PDF 材料标注。保留版次、页码、核对原文。"""
@@ -2020,7 +2197,7 @@ async def clear_spec_cache(ctx: Context) -> dict[str, object]:
 
 
 @app.tool(annotations=ToolAnnotations(readOnlyHint=True))
-@human
+@browser_query
 async def summarize_item(item_number: str, revision: str, ctx: Context) -> dict[str, object]:
     """一次查清一个料号（或一张工单）的三类关联：附件、关联变更单、上级装配。
 
@@ -2245,7 +2422,7 @@ async def expand_change_items(context, result, expand):
 
 
 @app.tool(annotations=ToolAnnotations(readOnlyHint=True))
-@human
+@browser_query
 async def list_change_items(change_number: str, expand: bool, ctx: Context) -> dict[str, object]:
     """查一张变更单（工单）影响了哪些料号。
 
@@ -2366,7 +2543,7 @@ SELECTED_TAB_JS = """() => {
 
 
 @app.tool(annotations=ToolAnnotations(readOnlyHint=True))
-@human
+@browser_query
 async def probe_agile_page(ctx: Context) -> dict[str, object]:
     """把当前 Agile 页面的内部结构完整导出来。
 
@@ -3009,7 +3186,7 @@ async def current_page_frames(context):
 
 
 @app.tool(annotations=ToolAnnotations(readOnlyHint=True))
-@human
+@browser_query
 async def describe_current_page(ctx: Context) -> dict[str, object]:
     """用大白话描述当前 Agile 页面：这是哪个东西、什么版本、有哪些页面可以翻、
     页面上有什么表格、哪些必填项还没填。
@@ -3742,7 +3919,7 @@ async def workbench_detail(context, number, drawings):
 
 
 @app.tool(annotations=ToolAnnotations(readOnlyHint=True))
-@human
+@browser_query
 async def query_workbench(ctx: Context, view: tasks.View = "overview", source: tasks.Source = "all",
                           keyword: str = "", owner: str = "", change_number: str = "",
                           drawings: bool = False, offset: int = 0, limit: int = 30) -> dict[str, object]:
@@ -3994,7 +4171,18 @@ def setup():
         if ask("3) 上传未经真实系统验证。仅在授权测试环境输入 yes 开启，回车关闭。").lower() == "yes":
             upload_enabled = "1"
 
+    while True:
+        override = ask("Edge 路径可选。回车自动查找，也可粘贴 msedge.exe 的完整路径。")
+        if not override:
+            break
+        candidate = edge.normalize_path(override)
+        if candidate.is_absolute() and candidate.name.lower() == "msedge.exe" and candidate.is_file():
+            override = str(candidate)
+            break
+        print("未找到指定的 msedge.exe，请检查路径。")
     config = {
+        "edge_path": override,
+        "cdp_port": os.getenv("AGILE_CDP_PORT", ""),
         "login_url": login_url,
         "write_env": write_env,
         "test_hosts": test_hosts,
@@ -4052,6 +4240,7 @@ def handoff_text(logged_in):
 - 用户说「料号」就是料号，说「版本/版次」就是修订版，说「变更单/IV 单/工单」就是变更单。
 
 【你能帮用户做的事】
+- 批量查原厂、原厂料号、规格描述、首选供应商和生命周期
 - 看个人主页、通知、今天的待办、逾期任务、待审批工单和本周进度。驳回通知只能证明历史事件。
 - 查一个料号有哪些版本，每个版本挂了哪些图纸
 - 比较两个版本的图纸差在哪（新增、移除、升版）
@@ -4092,22 +4281,15 @@ async def start():
         raise SystemExit(2)
 
     print("\n正在打开 Agile 窗口……")
-    async with async_playwright() as driver:
+    async with lifetime(app) as state:
         try:
-            context = await launch_persistent(driver)
+            async with lock:
+                await connect_workspace(state)
+            context = state["context"]
         except UserFacingError as exc:
             print(f"\n{exc.render()}\n")
             raise SystemExit(3)
-        try:
-            page = context.pages[0] if context.pages else await context.new_page()
-            try:
-                await page.goto(LOGIN, wait_until="domcontentloaded", timeout=45000)
-            except (BrowserError, asyncio.TimeoutError) as exc:
-                print("\n没能打开 Agile 登录页。")
-                print("请确认这台电脑现在连着公司网络，然后重新双击启动程序。")
-                print(f"（技术细节：{str(exc)[:160]}）\n")
-                raise SystemExit(4)
-
+        else:
             if not await workspace_ready(context):
                 print("\n请在新打开的窗口里登录 Agile，登录完这里会自动往下走。")
                 print("（最多等 5 分钟。不想等了可以直接关掉这个黑色窗口。）\n")
@@ -4150,17 +4332,12 @@ async def start():
             print("=" * 60 + "\n", flush=True)
 
             # 窗口留着，进程也留着 —— AI 通过调试端口接到同一个窗口上。
-            # 同事关掉这个黑色窗口就等于收工，Edge 会跟着退出。
+            # 本进程创建的窗口随进程退出，复用已有窗口时只断开连接。
             while True:
                 await asyncio.sleep(5)
                 if not context.pages:
                     print("\nAgile 窗口被关掉了，这次就到这里。")
                     break
-        finally:
-            try:
-                await context.close()
-            except BrowserError:
-                pass
 
 
 if __name__ == "__main__":

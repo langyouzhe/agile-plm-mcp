@@ -66,15 +66,13 @@ async def run_action(command, arguments, notify):
                                          "请点「连接 Edge」或双击「启动助手.cmd」，登录后再查询。")
         browser, context = connection
         try:
-            ready = await server.workspace_ready(context)
+            status = await server.connection_status(context, reused=True, attached=True)
+            ready = status["logged_in"]
             if command in ("状态", "重新连接"):
                 pages = [p for p in context.pages if server.agile_url(p.url)]
-                return {"logged_in": ready, "page_count": len(pages),
-                        "for_user": "Agile 已连接，可以查询。" if ready else
-                                    "请在专用 Edge 登录，等待 Agile 主界面加载完成。"}
+                return dict(status, page_count=len(pages))
             if not ready and command != "探测":
-                raise server.UserFacingError("尚未识别到已登录的 Agile 主界面。",
-                                             "请在专用 Edge 里完成登录，看到搜索框后重新查询。")
+                raise server.UserFacingError(status["for_user"], status["next_step"])
             ctx = _Ctx({"context": context, "driver": driver, "attached": browser}, notify)
             return await BROWSER_TOOLS[command](ctx=ctx, **arguments)
         finally:

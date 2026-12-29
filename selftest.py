@@ -405,7 +405,9 @@ async def desktop_checks(context, load):
                   "连接 Edge" in text() and fields["item_number"].get() == "TEST-01", text())
         await load(ITEM_HTML)
         await context.pages[0].evaluate("document.querySelectorAll('option:nth-child(n+4)').forEach(o=>o.remove())")
-        with patch.object(server, "attach_existing", return_value=(AsyncMock(), context)), \
+        browser = AsyncMock()
+        browser.is_connected = lambda: True
+        with patch.object(server, "attach_existing", return_value=(browser, context)), \
                 patch("开窗.open_window", new_callable=AsyncMock) as opener:
             window.connect.invoke()
             await finish()
@@ -633,6 +635,7 @@ async def lock_checks():
 
 
 async def main():
+    import tempfile
     # Local fixtures render synchronously or on a second tab click. Avoid production-length
     # waits for intentionally missing tables and never overwrite a user's diagnostic dump.
     original_pick = server.pick_table
@@ -647,8 +650,13 @@ async def main():
         return original_write(path, *args, **kwargs)
 
     await lock_checks()
-    with patch.object(server, "pick_table", fixture_pick), patch.object(Path, "write_text", fixture_write):
-        await run_checks()
+    # The simulated site must not compete with a live client for the Edge port lock.
+    with tempfile.TemporaryDirectory() as tmp:
+        fixture_lock = server.BrowserLock(Path(tmp) / "fixture.lock", timeout=3)
+        with (patch.object(server, "pick_table", fixture_pick),
+              patch.object(Path, "write_text", fixture_write),
+              patch.object(server, "lock", fixture_lock)):
+            await run_checks()
 
 
 async def spec_checks(client, call, load, page):
@@ -720,9 +728,141 @@ async def spec_checks(client, call, load, page):
     check("不同版次不复用", changed["cached"] == 0 and all(r["revision"] == "B" for r in changed["rows"]))
 
 
+async def connection_checks(context):
+    import tempfile
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    import 开窗 as launcher
+
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        exe = root / "Microsoft/Edge/Application/msedge.exe"
+        exe.parent.mkdir(parents=True)
+        exe.touch()
+        with patch.dict(os.environ, {"AGILE_EDGE_PATH": "", "ProgramFiles(x86)": folder}):
+            check("两个启动入口优先识别 x86 安装目录", launcher.edge_path() == server.require_edge() == str(exe))
+        with patch.dict(os.environ, {"AGILE_EDGE_PATH": f'"{exe}"'}):
+            check("带引号的自定义 Edge 路径", server.require_edge() == str(exe))
+        with patch.dict(os.environ, {"AGILE_EDGE_PATH": str(root / "missing/msedge.exe")}):
+            try:
+                server.require_edge()
+                check("错误路径被拒绝", False)
+            except server.UserFacingError as exc:
+                check("错误路径提示不要求关窗", "路径" in exc.happened and "关掉" not in exc.next_step)
+        with patch.dict(os.environ, {"AGILE_CDP_PORT": ""}), patch.object(server.edge, "port_open", return_value=True):
+            (root / "DevToolsActivePort").write_text("23456\n/devtools/browser/test", encoding="ascii")
+            check("识别专用资料目录已开启的动态端口", server.edge.configured_port(root) == 23456)
+        with patch.dict(os.environ, {"AGILE_CDP_PORT": "bad"}):
+            check("无效端口不会导致导入异常", server.edge.configured_port(root) == 0)
+    for text, expected in (("Executable doesn't exist --disable-popup-blocking", "找不到"),
+                           ("user data directory is already in use", "占用"),
+                           ("Access is denied", "拒绝"), ("unexpected --disable-popup-blocking", "未能确认")):
+        check("启动错误分类 " + expected, expected in server.edge.launch_error(server.BrowserError(text))[0])
+
+    driver = AsyncMock()
+    driver.chromium.connect_over_cdp.side_effect = server.BrowserError("connection refused")
+    with patch.object(server.edge, "port_open", return_value=True):
+        try:
+            await server.connect_workspace({"driver": driver})
+            check("端口占用应停止", False)
+        except server.UserFacingError as exc:
+            check("端口占用不会重复启动", "端口" in exc.happened and not driver.chromium.launch_persistent_context.called)
+    with patch.object(server.edge, "port_open", return_value=False):
+        try:
+            await server.connect_workspace({"driver": driver}, reuse_only=True)
+            check("仅连接模式", False)
+        except server.UserFacingError as exc:
+            check("仅连接模式不会打开第二个窗口", "未另开" in exc.happened and not driver.chromium.launch_persistent_context.called)
+    browser = SimpleNamespace(is_connected=Mock(return_value=True), close=AsyncMock())
+    other = SimpleNamespace(pages=[SimpleNamespace(url="http://other.test/")])
+    browser.contexts = [other]
+    driver.chromium.connect_over_cdp.side_effect = None
+    driver.chromium.connect_over_cdp.return_value = browser
+    try:
+        await server.attach_existing(driver)
+        check("其他网站不可接入", False)
+    except server.UserFacingError as exc:
+        check("拒绝其他站点并断开检查连接", "配置站点" in exc.happened and browser.close.await_count == 1)
+    login = SimpleNamespace(pages=[SimpleNamespace(url=server.LOGIN)])
+    browser.contexts = [context, login]
+    with patch.object(server, "workspace_ready", side_effect=lambda c: c is context):
+        check("多个会话优先连接唯一已登录工作区", (await server.attach_existing(driver))[1] is context)
+    with patch.object(server, "page_state", return_value="login"):
+        status = await server.connection_status(login, reused=True, wait=0)
+        check("登录页与连接异常分开提示", not status["logged_in"] and status["connection_status"] == "login_required")
+    with patch.object(server, "page_state", return_value="unknown"):
+        status = await server.connection_status(login, reused=True, wait=0)
+        check("未加载完的页面不当作登录页", status["connection_status"] == "not_ready")
+    state = dict(driver=driver, context=None)
+    with patch.object(server, "attach_existing", return_value=(browser, context)) as attach:
+        first = await server.connect_workspace(state)
+        second = await server.connect_workspace(state, reuse_only=True)
+        check("重复登录检查复用同一次连接", first["logged_in"] and second["attached"] and attach.await_count == 1)
+        state["attached"] = SimpleNamespace(is_connected=lambda: False, close=AsyncMock())
+        third = await server.connect_workspace(state)
+        check("断线后重新接入", third["logged_in"] and attach.await_count == 2)
+    fake = SimpleNamespace(url="about:blank", goto=AsyncMock(side_effect=server.BrowserError("net::ERR_NAME_NOT_RESOLVED")))
+    try:
+        await server.navigate_login(SimpleNamespace(pages=[fake]), reused=False)
+        check("网络错误应停止", False)
+    except server.UserFacingError as exc:
+        check("网络错误不报路径错误", "网络" in exc.next_step and "路径" not in exc.next_step)
+
+
+async def manufacturer_checks(client, call, load, context):
+    html = ITEM_HTML.replace('<div id="tabs">', """<div id="tabs">
+    <a href="#" onclick="show('mfr');return false">Manufacturers (3)</a>""").replace(
+        "<dt>Description:</dt>", "<dt>Lifecycle Phase:</dt><dd>Production</dd><dt>Description:</dt>").replace(
+        "if (current === 'bom')", """if (current === 'mfr') {
+        panel.innerHTML = table(['Mfr. Name','Mfr. Part Number','Mfr. Part Description',
+         'Mfr. Part Lifecycle Phase','Preferred Status','Mfr Supplier'], [
+          ['OEM-A','PN-01','Spec ' + rev(),'Active','Preferred','Vendor A'],
+          ['OEM-B','PN-02','','Obsolete','Not Preferred','Vendor B'],
+          ['OEM-C','PN-03','Other','Active','Preferred','Vendor C']]);
+        return;
+      }
+      if (current === 'bom')""")
+    await load(html)
+    args = dict(item_numbers=["TEST-01", "DA-999"], revision="B")
+    data = await call(client, "list_item_manufacturers", args)
+    check("单项失败不丢弃其它制造商结果", data.get("ok") == 1 and data["failed"] == 1
+          and data["status"] == "incomplete", data)
+    first = data["rows"][0]
+    rows = first["manufacturers"]
+    check("按指定版读取原厂料号与描述", rows[0]["manufacturer_part_number"] == "PN-01" and
+          rows[0]["manufacturer_description"] == "Spec B" and first["count_verified"], first)
+    check("物料与原厂生命周期分开", first["item_lifecycle"] == "Production"
+          and rows[1]["manufacturer_part_lifecycle"] == "Obsolete")
+    check("多家首选保留、非首选排除、空描述不猜", first["preferred_suppliers"] == ["Vendor A", "Vendor C"]
+          and not rows[1]["manufacturer_description"] and not rows[1]["preferred_supplier"])
+    await load(html.replace("Manufacturers (3)", "Manufacturers (2)"))
+    bad = await call(client, "list_item_manufacturers", dict(item_numbers="TEST-01"))
+    check("数量冲突不报告完整", bad["rows"][0]["status"] == "incomplete"
+          and not bad["rows"][0]["manufacturers"] and not bad["rows"][0]["count_verified"])
+    await load(html.replace("Manufacturers (3)", "制造商 (3)").replace("Mfr. Name", "原厂名称")
+               .replace("Mfr. Part Number", "原厂料号").replace("Mfr Supplier", "供应商"))
+    zh = await call(client, "list_item_manufacturers", dict(item_numbers="TEST-01\n"))
+    check("中文原厂表头", zh["rows"][0]["manufacturers"][0]["manufacturer"] == "OEM-A")
+    slow = html.replace("show('title');return false", "setTimeout(()=>show('title'),1100);return false")
+    await load(slow.replace("</body>", """<script>
+      document.getElementById('panel').innerHTML='<div id="ITEMTABLE_MANUFACTURERS">old</div>';
+      </script></body>"""))
+    slow_result = await call(client, "list_item_manufacturers", dict(item_numbers="TEST-01"))
+    check("重复查询等待旧制造商表消失后读取生命周期",
+          slow_result["rows"][0]["item_lifecycle"] == "Production", slow_result)
+    for invalid in ("", ["A"] * 101):
+        err = await call(client, "list_item_manufacturers", dict(item_numbers=invalid))
+        check("拒绝超范围批量输入", "__error__" in err)
+    check("首选行缺供应商不能拿原厂名代替",
+          server.mfr.normalize({"m":"OEM","p":"Preferred"},
+                               {"manufacturer":"m","preferred_status":"p"})["preferred_supplier"] is None)
+    await load(ITEM_HTML)
+    await connection_checks(context)
+
+
 async def run_checks():
     async with async_playwright() as driver:
-        browser = await driver.chromium.launch(channel="msedge", headless=True)
+        browser = await driver.chromium.launch(executable_path=server.require_edge(), headless=True)
         context = await browser.new_context()
         await context.route("**/*", lambda route: route.fulfill(
             content_type="text/html", body=CURRENT["html"]))
@@ -747,6 +887,9 @@ async def run_checks():
 
         async with create_connected_server_and_client_session(server.app) as client:
             await client.call_tool("use_fixture", {})
+
+            print("\n[新版] 制造商与连接")
+            await manufacturer_checks(client, call, load, context)
 
             print("\n[0] 描述、下级 BOM 和 PDF 图纸")
             await page.set_content('<p>Material: ABS</p><p>R12</p><p>Notes: Deburr</p>'
@@ -921,7 +1064,7 @@ async def run_checks():
             print("\n[3] 变更单与 Where Used")
             changes = await call(client, "list_revision_changes", {"item_number": "TEST-01", "revision": "A"})
             check("查到一张变更单",
-                  changes["status"] == "ok" and changes["rows"][0]["Change Number"] == "ECO-000100", changes)
+                  changes.get("status") == "ok" and changes["rows"][0]["Change Number"] == "ECO-000100", changes)
             where = await call(client, "list_where_used", {"item_number": "TEST-01", "revision": "A"})
             check("查到两个上级装配",
                   where["status"] == "ok" and [r["Item Number"] for r in where["rows"]] == ["ASM-001", "ASM-002"],
@@ -1244,7 +1387,7 @@ async def run_checks():
 
             print("\n[12] 配置与启动")
             check("配置键覆盖登录地址与两道闸门",
-                  set(server.CONFIG_KEYS) == {"login_url", "write_env", "test_hosts",
+                  set(server.CONFIG_KEYS) == {"login_url", "edge_path", "cdp_port", "write_env", "test_hosts",
                                               "editable_fields", "upload_enabled"},
                   server.CONFIG_KEYS)
             check("交接文字文件已定义", server.HANDOFF_PATH.name.endswith(".txt"),

@@ -2,7 +2,7 @@
 
 这个原型通过 Edge 读取当前 Agile 账号可见的料号、修订版和附件。第一次在自己的部署上使用时，请用一个熟悉的料号核对版本和附件。网页变更后可能需要重新校准。长期集成也可评估 Agile SDK 或 Agile Integration Services。
 
-> **当前版本：1.3.0（2026-12-28）**，更新记录见 [CHANGELOG.md](CHANGELOG.md)。
+> **当前版本：1.4.0（2026-12-29）**，更新记录见 [CHANGELOG.md](CHANGELOG.md)。
 >
 > **数据外发提示：** 接入 AI 客户端后，查询结果会经该客户端发给它配置的大模型服务，可能离开本机；MCP 服务自身只在本机通过专用 Edge 读取公司 Agile，不访问外网。请按公司数据管理规定使用。
 
@@ -19,12 +19,28 @@
 
 ## 更新项目
 
-当前版本 **1.3.0**（2026-12-28），完整改动见 [CHANGELOG.md](CHANGELOG.md)。MCP 握手会显示项目版本号；在项目目录运行 `.\.venv\Scripts\python.exe agile_plm_mcp.py --version` 可查看版本（输出 `agile-plm 1.3.0`）。运行 `.\.venv\Scripts\python.exe -X utf8 -B mcp_probe.py` 会做握手自检并核对版本，成功时显示「版本核对通过」。
+当前版本 **1.4.0**（2026-12-29），完整改动见 [CHANGELOG.md](CHANGELOG.md)。MCP 握手会显示项目版本号；在项目目录运行 `.\.venv\Scripts\python.exe agile_plm_mcp.py --version` 可查看版本（输出 `agile-plm 1.4.0`）。运行 `.\.venv\Scripts\python.exe -X utf8 -B mcp_probe.py` 会做握手自检并核对版本，成功时显示「版本核对通过」。
 
 - **有 Git：** 双击 `更新.cmd`。脚本会在项目目录执行 `git pull --ff-only`，成功后调用 `启动助手.cmd --agent` 检查运行环境、自检 MCP 并重新生成配置。也可以手动执行 `git pull --ff-only`，再双击 `接入Agent.cmd`。本地有未提交修改导致无法更新，或分支无法快进时，脚本会停下并提示，不会强制覆盖。
 - **没有 Git：** 在 GitHub 仓库页面选择 Code → Download ZIP，解压后覆盖项目里的程序文件。保留本机文件：`.venv/`、`.edge-profile/`、`agile_config.json`、`agile-mcp-config.json`、`previews/` 和日志。覆盖后运行一次 `接入Agent.cmd`（或 `启动助手.cmd --agent`），让启动脚本核对依赖并重新生成配置。ZIP 覆盖不会删除旧版已移除的文件，跨版本较多时请对照 [CHANGELOG.md](CHANGELOG.md) 和下面的文件说明检查。
 - 依赖有变化时，启动脚本会按 `requirements.txt` 精确核对并自动补齐；不需要手动重建环境。
 - 更新完成后重启正在使用的 AI 客户端，让它重新加载 MCP 服务；再运行 `mcp_probe.py` 或查看握手输出确认版本。
+
+## 连接已有的 Agile 窗口
+
+如果已经用助手登录，直接说「查这个料号的原厂信息」。新客户端会尝试连接已登录的专用 Edge，查询本身不会开新窗口。只想检查连接时可说「只连接我已经打开的 Agile，不要新开窗口」。
+
+- 默认连接本机专用端口 `9333`。若手动启动的专用 Edge 使用其他端口，可在本机配置 `agile_config.json` 里设置 `cdp_port`，或设置 `AGILE_CDP_PORT`。使用自动分配端口的专用资料目录时，助手也能识别其中的端口记录。
+- 普通 Edge 窗口若未开放本机连接，助手无法直接接管。可保留原来的窗口，双击 `启动助手.cmd`，在专用窗口登录一次。助手不复制日常浏览器的登录资料。遇到端口占用、不同站点或多个无法区分的会话时会提示原因并停止。
+- 所有入口共用同一套 Edge 查找逻辑。先用指定的路径，否则检查两种 Program Files 和当前用户的 LocalAppData 目录。自动检测失败时，运行 `启动助手.cmd --setup`，粘贴含 `msedge.exe` 的完整路径。也可在本机配置中填写 `edge_path`，例如 `C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe`。环境变量 `AGILE_EDGE_PATH` 优先。指定路径无效时会提示纠正，清空后恢复自动检测。
+
+## 原厂与采购信息
+
+说「查 DEMO-001 的 B 版原厂名称、原厂料号、规格描述和首选供应商」或「批量查这批料号的制造商和生命周期」。`list_item_manufacturers` 接受单个料号、逐行文本或最多 100 个料号的列表。版次留空时，每个物料分别使用页面选中版。查询会切换标签页，开始前请先处理未保存的编辑。
+
+物料生命周期取自标题栏。原厂零件的生命周期、原厂料号、描述、供应商及首选标记取自 Manufacturers。明确列出的首选供应商优先，其次列出标为首选的原厂记录对应的供应商，并注明来源。多家首选全部保留。缺少描述或供应商时保留空值，不能据此判断两种零件可互换。
+
+每项分别返回已核对的料号、版次、读取状态、页数、总数核对结果和缺失提示。空表、读取失败与数量不符分开报告，批量查询可保留其他成功项。
 
 ## 个人工作台
 
@@ -122,6 +138,7 @@
 | 清理缓存 | `clear_spec_cache` | 「清理物料和图纸内存缓存」 | 仅本地测试 |
 | 物料详情 | `read_item_details` | 「查 DEMO-001 的 B 版详细描述和材质」 | 仅本地测试 |
 | 下级 BOM | `list_item_bom` | 「列出 DEMO-001 的直接子件、用量和原材料」 | 仅本地测试 |
+| 原厂和首选供应商 | `list_item_manufacturers` | 「批量查询这两个料号的制造商及生命周期」 | 真机验证了空表、多家首选、生命周期和缺失描述。非空描述用模拟数据验证 |
 | PDF 读图 | `read_drawing_pdf` | 「读 DEMO-001 的 A 版 example.pdf 第 2 页，列出尺寸、公差、材质和技术要求」 | 仅本地测试 |
 | 一次查全三类关联 | `summarize_item` | 「把料号 DEMO-001 相关的都列出来：附件、变更单、上级装配」；也可用工单号问「把工单 DA-000000 改了哪些料号、这些料号相关都列出来」 | ❌ 新工具，仅本地测试 |
 | 工单反查受影响料号 | `list_change_items` | 「工单 DA-000000 改了哪些料号？」 | ✅ 已在真实工单页读出双层表的料号（探针数据核对） |
@@ -222,7 +239,7 @@ py -3.12 -m venv .venv
 
 若单位使用内部 Python 软件源，按本机管理员提供的软件源地址安装依赖。
 
-浏览器用的是系统自带的 Edge（`channel="msedge"`），不需要额外下载 Playwright 浏览器。
+使用本机安装的 Edge，启动前核对可执行文件路径，无需额外下载浏览器。
 
 若需在对话里使用工具，可按下面的示例配置 MCP 客户端。把路径换成本机项目的实际路径。
 
@@ -246,7 +263,7 @@ py -3.12 -m venv .venv
 | 双击 `verify_agile.cmd` 或运行 `.\启动助手.cmd --verify` | 在控制台通过 MCP 查询和诊断。 |
 | 双击 `接入Agent.cmd` 或运行 `.\启动助手.cmd --agent` | 首次接入 AI 客户端：准备环境、自检 MCP，并生成客户端配置片段。 |
 | 双击 `更新.cmd` | 在 Git 工作副本中执行 `git pull --ff-only`，成功后运行 `启动助手.cmd --agent`。没有 Git 时提示改用 ZIP 覆盖。 |
-| `.\.venv\Scripts\python.exe agile_plm_mcp.py --version` | 查看项目版本（如 `agile-plm 1.3.0`）。 |
+| `.\.venv\Scripts\python.exe agile_plm_mcp.py --version` | 查看项目版本（如 `agile-plm 1.4.0`）。 |
 | `.\.venv\Scripts\python.exe 助手.py 状态` | 检查是否连接到已打开的专用 Edge。用 `--help` 查看其他命令行操作。 |
 
 ### 登录地址与权限

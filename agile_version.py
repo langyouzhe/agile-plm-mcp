@@ -1,3 +1,3 @@
 """项目版本号。发布前同步更新这里和 CHANGELOG.md。"""
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"

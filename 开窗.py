@@ -7,17 +7,15 @@ AI 那边通过同一个调试端口接到这个窗口上操作。
 给同事用：双击「启动助手.cmd」即可，不用管这个脚本。
 """
 import asyncio
-import os
-import socket
 import subprocess
 import sys
 import time
-from pathlib import Path
 from urllib.parse import urlsplit
 
 from playwright.async_api import async_playwright
 
 import agile_plm_mcp as server
+from agile_edge import edge_path, port_open, launch_error
 
 
 def edge_args(exe, port, profile, url):
@@ -25,6 +23,7 @@ def edge_args(exe, port, profile, url):
     return [
         exe,
         f"--remote-debugging-port={port}",
+        "--remote-debugging-address=127.0.0.1",
         f"--user-data-dir={profile}",
         "--no-first-run",
         "--no-default-browser-check",
@@ -37,30 +36,8 @@ def edge_args(exe, port, profile, url):
     ]
 
 
-def port_open(port):
-    """调试端口在不在监听。"""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.settimeout(0.3)
-        return s.connect_ex(("127.0.0.1", port)) == 0
-
-
-def edge_path():
-    candidates = [
-        os.getenv("AGILE_EDGE_PATH", ""),
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-    ]
-    for path in candidates:
-        if path and Path(path).is_file():
-            return path
-    return None
-
-
 def launch_edge(port, url):
-    exe = edge_path()
-    if not exe:
-        raise server.UserFacingError(
-            "找不到 Microsoft Edge。", "请确认已安装 Edge，或请维护者设置 AGILE_EDGE_PATH。")
+    exe = server.require_edge()
 
     profile = server.PROFILE_DIR
     profile.mkdir(parents=True, exist_ok=True)
@@ -75,6 +52,11 @@ def launch_edge(port, url):
 
 
 async def open_window():
+    async with server.lock:
+        return await _open_window()
+
+
+async def _open_window():
     """打开或复用专用 Edge。确认页面与配置匹配后断开检查连接。"""
     port, url = server.CDP_PORT, server.LOGIN
     try:
@@ -95,8 +77,7 @@ async def open_window():
         try:
             launch_edge(port, url)
         except OSError as exc:
-            raise server.UserFacingError(
-                "无法启动专用 Edge。", "请检查浏览器路径和本目录的写入权限，再重试。") from exc
+            raise server.UserFacingError(*launch_error(exc)) from None
 
     # 新进程的连接端口常常比登录页更早就绪。端口有响应并不能证明是 Agile。
     deadline = time.monotonic() + (4 if existing else 20)
@@ -112,10 +93,8 @@ async def open_window():
                 if connection:
                     browser, context = connection
                     try:
-                        for page in context.pages:
-                            if server.agile_url(page.url) and not await server.looks_like_login(page):
-                                return "已连接到 Agile 工作区，可以开始查询。"
-                        return "已打开 Agile，请在专用 Edge 完成登录后查询。"
+                        result = await server.connection_status(context, reused=existing, attached=True)
+                        return result["for_user"]
                     finally:
                         await browser.close()
             await asyncio.sleep(0.5)
@@ -123,8 +102,10 @@ async def open_window():
     if existing:
         raise server.UserFacingError(
             "本机连接端口已占用，无法连接 Agile。", "请确认助手专用的 Edge 已打开 Agile，再重试。")
+    if port_open(port):
+        raise server.network_error()
     raise server.UserFacingError(
-        "暂时无法连接 Agile。", "请检查公司网络，在专用 Edge 中完成登录后重试。")
+        "Edge 启动后未开放本机连接。", "请检查专用资料目录是否占用，或公司策略是否允许本机连接。")
 
 
 def main():

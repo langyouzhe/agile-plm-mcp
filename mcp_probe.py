@@ -27,6 +27,7 @@ EXPECTED_TOOLS = (
     "list_where_used",
     "read_item_details",
     "list_item_bom",
+    "list_item_manufacturers",
     "read_drawing_pdf",
     "batch_get_item_specs",
     "resolve_item_material",
