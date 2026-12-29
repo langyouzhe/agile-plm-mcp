@@ -1,7 +1,7 @@
 @echo off
 setlocal
 chcp 65001 >nul
-title Agile PLM 助手更新
+title Agile PLM MCP - 更新
 pushd "%~dp0" || exit /b 1
 set "status=0"
 
@@ -15,7 +15,7 @@ if errorlevel 1 goto pull_failed
 
 echo.
 echo 代码更新完成，正在检查运行环境并生成配置……
-call "%~dp0启动助手.cmd" --agent
+call "%~dp0接入Agent.cmd" --no-pause
 if errorlevel 1 goto agent_failed
 goto finish
 
@@ -46,7 +46,7 @@ goto finish
 :agent_failed
 echo.
 echo 代码已更新，但环境准备、MCP 自检或配置生成没有完成。
-echo 请查看上面的提示，修正后重新运行 启动助手.cmd --agent。
+echo 请查看上面的提示，修正后重新运行 接入Agent.cmd。
 set "status=1"
 goto finish
 

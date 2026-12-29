@@ -1,31 +1,7 @@
-"""Agile PLM 助手 —— 单个 MCP 服务：配置一次、登录一次，覆盖全部功能。
+"""Agile PLM 本地 MCP 服务。通过标准输入输出连接 AI 客户端。
 
-**使用者不是程序员。** 他们只会用大白话说需求，看不到工具名、看不到 JSON、看不到报错原文。
-所以本服务有三条硬规矩：
-  1. 每个工具的返回值都带 `for_user`（可以直接念给用户听的一句话）和 `next_step`（下一步该干什么）。
-  2. 任何失败都翻译成「发生了什么 + 接下来怎么办」，技术细节单独放在最后一段，只给助手看。
-  3. 凡是会改动 Agile 的动作，必须先出预览、用户点头、凭一次性令牌才执行。
-
-只读：
-  open_agile                    打开专用 Edge 窗口，等你本人登录
-  describe_current_page         用大白话描述当前页面（助手的"眼睛"）
-  query_workbench               个人主页、审批、任务、通知和本周进度
-  probe_agile_page              导出当前页面结构（只读，给维护者校准用）
-  list_revision_attachments     查料号各修订版及附件
-  compare_revision_attachments  比较两版附件：新增 / 移除 / 升版
-  list_revision_changes         查某一修订版关联的工程变更单
-  list_where_used               查这个零件用在哪些上级装配
-  match_drawing_folder          扫本地文件夹，认出哪个图纸文件配哪个料号（不碰 Agile）
-
-写入（必须先预览、用户确认、凭令牌执行）：
-  create_eco                    创建未提交的工程变更单并添加受影响物料
-  update_item_field             更新白名单内的物料字段
-  preview_drawing_upload        生成图纸上传预览表（不碰 Agile）
-  commit_drawing_upload         凭令牌上传图纸到变更单 / IV 单
-
-本机验证：python agile_plm_mcp.py --verify   （连真实 Agile，需要你本人登录）
-一次性设置：python agile_plm_mcp.py --setup   （把登录地址和权限记进 agile_config.json，之后不再问）
-结构自测：python selftest.py                 （本地夹具，不联网）
+接入和配置使用「接入Agent.cmd」。登录由用户本人在专用 Edge 中完成。
+mcp_probe.py 核对服务版本、接入提示及工具清单。selftest.py 使用离线测试页面。
 """
 import asyncio
 import functools
@@ -36,7 +12,6 @@ import json
 import os
 import re
 import secrets
-import shlex
 import sys
 import time
 from collections import Counter
@@ -45,8 +20,6 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit, urljoin
 
-from mcp import ClientSession, StdioServerParameters
-from mcp.client.stdio import stdio_client
 from mcp.server.fastmcp import Context, FastMCP, Image
 from mcp.types import ToolAnnotations
 from playwright.async_api import Error as BrowserError, async_playwright
@@ -490,15 +463,9 @@ def write_gate():
 
 
 # ---- 浏览器会话 -----------------------------------------------------------
-# 用固定的浏览器配置目录：同事登录一次，登录状态就存在磁盘上，之后再打开不用重新登录。
-#
-# 关键设计：启动器开着的窗口**不会被关掉**。它开着调试端口，AI 这边通过 CDP 接到同一个窗口上，
-# 所以同事登录完窗口一直在，随时能看到 AI 在页面上做什么。
-# 同一个配置目录同时只能被一个 Edge 进程占用 —— 所以 AI 优先「接上已有窗口」，
-# 接不上才自己开一个，绝不会和启动器抢。
+# 复用本机专用 Edge 的登录状态。只有当前服务创建的窗口才随服务退出。
 PROFILE_DIR = Path(os.getenv("AGILE_PROFILE_DIR",
                              str(Path(__file__).resolve().parent / ".edge-profile")))
-HANDOFF_PATH = Path(__file__).resolve().parent / "给AI的交接文字.txt"
 CDP_PORT = edge.configured_port(PROFILE_DIR)
 CDP_URL = f"http://127.0.0.1:{CDP_PORT}"
 
@@ -528,7 +495,7 @@ async def lifetime(app):
     async with async_playwright() as driver:
         # persistent / attached 单独放键：自测夹具会直接往 context 里塞自己的浏览器上下文，
         # 不能被这里的收尾逻辑关掉。
-        # attached 表示「接在启动器开的窗口上」—— 服务退出时只断开连接，绝不关别人的窗口。
+        # attached 表示「复用已有的专用窗口」—— 服务退出时只断开连接，绝不关别人的窗口。
         state = {"driver": driver, "browser": None, "context": None,
                  "persistent": None, "attached": None}
         try:
@@ -722,7 +689,7 @@ async def connect_workspace(state, *, reuse_only=False):
         return await connection_status(context, reused=True, attached=True)
     if reuse_only:
         raise UserFacingError("未发现可连接的 Agile 专用窗口，未另开窗口。",
-                              "普通 Edge 未开放连接时无法直接接管。请使用「启动助手.cmd」登录，或核对专用窗口端口。")
+                              "普通 Edge 未开放连接时无法直接接管。请在对话中说「打开 Agile」并在专用窗口登录，或核对连接端口。")
     context = await launch_persistent(state["driver"])
     state.update(context=context, persistent=context)
     if any(agile_url(p.url) for p in context.pages):
@@ -2871,7 +2838,7 @@ th{{background:#f5f5f5;font-weight:500}}
 </table>
 {'<h2 style="font-size:16px;font-weight:500;margin:24px 0 8px">以下图纸有问题，这次不会传</h2><table><tr><th>图纸号</th><th colspan="2">问题</th></tr>' + gap_rows + '</table>' if gaps else ''}
 <div class="foot">实际上传需要在已获授权的测试环境中，使用同一 MCP 会话生成预览并确认。
-若从桌面窗口或命令行查看此文件，请先在该会话中重新生成预览。</div>
+切换 AI 客户端或重启 MCP 服务后，请在新会话中重新生成预览。</div>
 </html>"""
 
 
@@ -3994,146 +3961,7 @@ async def query_workbench(ctx: Context, view: tasks.View = "overview", source: t
                          "通知与待办分开说明。需要详情可按工单号查料号和图纸。")
 
 
-# ---- 本机验证（连真实 Agile）----------------------------------------------
-async def show_progress(progress, total, message):
-    if message:
-        print(message, flush=True)
-
-
-async def confirm_in_console(question):
-    answer = (await asyncio.to_thread(input, question)).strip().lower()
-    return answer in ("y", "yes", "是", "确认")
-
-
-async def verify():
-    stage("启动 MCP 客户端")
-    # StdioServerParameters 的 env 会整体替换父进程环境，必须自己合并，
-    # 否则子进程没有 PATH / SystemRoot。
-    env = {**os.environ, "PYTHONUTF8": "1", "AGILE_LOGIN_URL": LOGIN}
-    if os.getenv("AGILE_VERIFY_LOG"):
-        env["AGILE_VERIFY_LOG"] = os.environ["AGILE_VERIFY_LOG"]
-    params = StdioServerParameters(command=sys.executable, args=[str(Path(__file__).resolve())], env=env)
-    failure = None
-    async with stdio_client(params) as streams:
-        async with ClientSession(*streams) as client:
-            await client.initialize()
-            start = await client.call_tool("open_agile", {})
-            if start.isError:
-                stage("打开登录页失败")
-                failure = start.content[0].text
-            else:
-                await repl(client, (start.structuredContent or {}).get("logged_in"))
-    # 在 anyio 任务组外面退出，终端才不会甩一坨堆栈。
-    if failure:
-        print(failure, flush=True)
-        raise SystemExit(1)
-
-
-CONSOLE_COMMANDS = {
-    "/attach": "查各版附件：直接输入料号，或输入 /attach 料号",
-    "/compare": "比较附件：/compare 料号 旧版 新版",
-    "/changes": "查变更单：/changes 料号 [修订版]",
-    "/whereused": "查上级装配：/whereused 料号 [修订版]",
-    "/change": "查工单关联料号：/change 工单号（如 DA-000000）",
-    "/probe": "检查当前网页：/probe",
-    "/eco": "预览建单：/eco 类型 料号,料号 说明",
-    "/field": '预览改字段：/field 料号 "字段名" "新值"',
-}
-
-
-async def repl(client, logged_in=None):
-    print("已连接 Agile。请保持 Edge 窗口打开。" if logged_in else
-          "请在专用 Edge 中完成登录，看到 Agile 首页后再回到这里。", flush=True)
-    print("直接输入料号即可查各版附件。输入 /help 查看其他操作，/exit 退出。")
-    last = None
-    while True:
-        try:
-            line = (await asyncio.to_thread(input, "料号或命令 > ")).strip()
-        except EOFError:
-            return
-        if not line:
-            continue
-        if line.lower() == "/exit":
-            stage("用户主动退出")
-            break
-        try:
-            parts = shlex.split(line) if line.startswith("/") else [line]
-        except ValueError:
-            print('引号没有配对。带空格的版本名或字段值请放在一对英文双引号中。')
-            continue
-        command, args = parts[0].lower(), parts[1:]
-        if not line.startswith("/"):
-            command, args = "/attach", [line]
-        if command in ("/help", "/?"):
-            print("\n".join(CONSOLE_COMMANDS.values()))
-            print("/details 查看上一次查询的详细结果；/exit 退出。")
-        elif command == "/details":
-            print(json.dumps({k: v for k, v in last.items() if k != "confirm_token"},
-                             ensure_ascii=False, indent=2) if last else "还没有可查看的结果。")
-        elif command == "/probe" and not args:
-            last = await call_and_print(client, "probe_agile_page", {})
-        elif command == "/attach" and len(args) == 1:
-            last = await call_and_print(client, "list_revision_attachments", {"item_number": args[0]})
-        elif command == "/compare" and len(args) == 3:
-            last = await call_and_print(client, "compare_revision_attachments",
-                                 {"item_number": args[0], "revision_a": args[1], "revision_b": args[2]})
-        elif command == "/changes" and len(args) in (1, 2):
-            last = await call_and_print(client, "list_revision_changes",
-                                 {"item_number": args[0], "revision": args[1] if len(args) > 1 else ""})
-        elif command == "/whereused" and len(args) in (1, 2):
-            last = await call_and_print(client, "list_where_used",
-                                 {"item_number": args[0], "revision": args[1] if len(args) > 1 else ""})
-        elif command == "/change" and len(args) == 1:
-            last = await call_and_print(client, "list_change_items",
-                                 {"change_number": args[0], "expand": False})
-        elif command == "/eco" and len(args) >= 3:
-            last = await write_flow(client, "create_eco", {
-                "change_type": args[0], "affected_items": args[1].split(","),
-                "description": " ".join(args[2:]), "reason": ""})
-        elif command == "/field" and len(args) == 3:
-            last = await write_flow(client, "update_item_field",
-                             {"item_number": args[0], "field": args[1], "new_value": args[2], "revision": ""})
-        else:
-            print(CONSOLE_COMMANDS.get(command, "没有识别这个命令。输入 /help 查看用法。"))
-
-
-def print_console_result(result):
-    from agile_results import make_report
-    report = make_report(result, cn_header)
-    print(report.text())
-    if result.get("reason") and not report.notice:
-        print(result["reason"])
-    if result.get("status") == "preview":
-        print("目标系统：" + str(result.get("host", HOST)))
-        for key, value in (result.get("payload") or {}).items():
-            print(f"  {key}：{value}")
-
-
-async def call_and_print(client, name, arguments):
-    print("正在读取页面或准备结果，请保持 Edge 打开……", flush=True)
-    answer = await client.call_tool(name, arguments, progress_callback=show_progress)
-    if answer.isError:
-        stage("返回错误")
-        text = answer.content[0].text
-        print(text.split("（技术细节")[0].removeprefix(f"Error executing tool {name}: ").strip(), flush=True)
-        return {"error": text}
-    print_console_result(answer.structuredContent)
-    if answer.structuredContent.get("status") != "preview":
-        print("输入下一个料号继续，或输入 /details 查看详细结果。", flush=True)
-    return answer.structuredContent
-
-
-async def write_flow(client, name, arguments):
-    """先预览，人工确认后才执行 —— 与对话里的流程一致。"""
-    preview = await call_and_print(client, name, {**arguments, "confirm_token": ""})
-    if not preview or preview.get("status") != "preview":
-        return preview
-    if not await confirm_in_console("执行上面这项修改？输入「确认」或 y 执行；直接回车取消："):
-        print("已取消，未写入。", flush=True)
-        return preview
-    return await call_and_print(client, name, {**arguments, "confirm_token": preview["confirm_token"]})
-
-
+# ---- 首次接入与重新配置 ---------------------------------------------------
 def setup():
     """只允许沿用登录地址。重新设置时，写入权限必须再次明确开启。"""
     def ask(question):
@@ -4205,160 +4033,23 @@ def setup():
     else:
         print("  只能查看，不能改动 Agile（最安全）")
     print(f"  上传开关：{'已开启，仅允许名单内测试服务器' if upload_enabled else '未开启'}")
-    print("  以上是文件设置。若另有环境变量，重启时以环境变量为准。桌面窗口始终只读。")
+    print("  以上是文件设置。若另有环境变量，重启时以环境变量为准。")
     print(f"\n配置文件在：{CONFIG_PATH}")
-    print("想改设置，重新运行一次同样的命令即可。\n")
+    print("如需更改设置，请运行「接入Agent.cmd --setup」。\n")
 
 
-def handoff_text(logged_in):
-    """生成给 AI 看的交接文字。同事只需要整段复制，不用看懂里面任何一行。"""
-    if WRITE_ENV == "test" and HOST and HOST.lower() in TEST_HOSTS:
-        permission = ("可以改动这台系统（建单、改内容）。但每一次改动都必须先出预览，"
-                      "等用户明确说「确认」才执行。")
-    else:
-        permission = "只能查看，不能改动这台系统里的任何东西。用户想改的话，如实告诉他做不到。"
-    upload = ("已开启。仍然必须先出预览、用户确认才上传；只新增，不删除、不覆盖已有文件。"
-              if UPLOAD_ENABLED and WRITE_ENV == "test" and HOST in TEST_HOSTS else
-              "未开启。用户要传图纸时，先帮他看文件夹、核对齐不齐，然后告诉他这个功能还没打开。")
-    login = ("已经登录好了，不需要再让用户登录。" if logged_in else
-             "还没有登录。请先让用户在打开的窗口里登录，登录完再继续。")
-
-    return f"""===== 从这一行开始复制 =====
-你现在在帮一位同事操作 Agile PLM（公司的物料与图纸管理系统）。请严格按下面的要求做事。
-
-【当前情况】
-- 使用本机已配置的 Agile 系统。
-- 登录状态：{login}
-- 你的权限：{permission}
-- 传图纸功能：{upload}
-- **Agile 窗口已经开着，不要另开一个，也不要关掉它。** 直接说「打开 Agile」，
-  我会接到你眼前这个窗口上干活，你能亲眼看到我在页面上做什么。
-
-【说话方式】
-- 全程用大白话中文。不要出现工具名、字段名、状态码、JSON、报错原文这类词。
-- 每次先给结论，再给必要的细节。不要把原始数据整段贴给用户。
-- 用户说「料号」就是料号，说「版本/版次」就是修订版，说「变更单/IV 单/工单」就是变更单。
-
-【你能帮用户做的事】
-- 批量查原厂、原厂料号、规格描述、首选供应商和生命周期
-- 看个人主页、通知、今天的待办、逾期任务、待审批工单和本周进度。驳回通知只能证明历史事件。
-- 查一个料号有哪些版本，每个版本挂了哪些图纸
-- 比较两个版本的图纸差在哪（新增、移除、升版）
-- 查某个版本关联了哪些变更单
-- 查这个零件用在哪些上级装配上
-- 看一个文件夹里的图纸齐不齐、缺哪些、哪个文件对不上
-- 生成上传预览表（只预览，不上传）
-
-【做事方式】
-- 多料号规格清单用 batch_get_item_specs，材料追溯用 resolve_item_material。说明缓存时间、缺失和冲突。
-  追溯会读规格附件，仅查标题栏时关闭 trace。核对参数时按来源文件和页码传 region_text 读局部。
-- 用户没说要改东西时，只做查询。查询不会改动系统，可以放心做。
-- 任何会改动系统的动作，必须先出预览，把「要改什么、每个值从哪来」讲清楚，
-  等用户明确说「确认 / 可以 / 传吧」之后才执行。用户没点头绝不能执行。
-- 拿不准就停下来问人，不要自己猜一个值填进去。
-- 一次只做一件事，做完告诉用户结果，不要连着跑一串用户没要求的动作。
-- 失败时告诉用户「发生了什么」和「接下来怎么办」，不要自己重试可能造成重复的动作。
-
-【每次回答都必须交代两件事】
-用户是来办事的，不是来看程序的。所以每次回答的最后，必须用这两个小标题写清楚：
-- 「还需要你给我什么」：缺哪些文件、缺哪个信息、缺哪个权限。没有就写「没有，都齐了」。
-- 「需要你确认的地方」：哪些是你猜的、哪些拿不准、哪些要他点头才能做。没有就写「没有」。
-这两段每次都要写，即使内容是「没有」。用户靠它们知道下一步该干什么。
-
-现在请先问用户：今天要做什么？
-===== 复制到这一行结束 ====="""
-
-
-async def start():
-    """双击启动用：打开 Agile 窗口 → 等同事登录 → 输出一段可以直接复制给 AI 的文字。
-
-    **窗口会一直开着，这个黑色窗口也要一直开着。** AI 通过调试端口接到同一个窗口上干活，
-    同事能亲眼看到 AI 在页面上做什么。做完事再一起关。
-    """
-    if not HOST:
-        print("\n这个助手还没有设置过 Agile 的登录地址。")
-        print("请先双击一次「启动助手.cmd」，它会引导你完成设置。\n")
-        raise SystemExit(2)
-
-    print("\n正在打开 Agile 窗口……")
-    async with lifetime(app) as state:
-        try:
-            async with lock:
-                await connect_workspace(state)
-            context = state["context"]
-        except UserFacingError as exc:
-            print(f"\n{exc.render()}\n")
-            raise SystemExit(3)
-        else:
-            if not await workspace_ready(context):
-                print("\n请在新打开的窗口里登录 Agile，登录完这里会自动往下走。")
-                print("（最多等 5 分钟。不想等了可以直接关掉这个黑色窗口。）\n")
-                deadline = time.time() + 300
-                waited = 0
-                while time.time() < deadline:
-                    await asyncio.sleep(2)
-                    waited += 2
-                    if await workspace_ready(context):
-                        break
-                    if waited % 30 == 0:
-                        # 不到一分钟时说秒，不然会出现「已经等了 0 分钟」。
-                        elapsed = f"{waited} 秒" if waited < 60 else f"{waited // 60} 分钟"
-                        print(f"  还在等你登录……（已经等了 {elapsed}）", flush=True)
-                else:
-                    print("\n等了 5 分钟还没有登录成功。")
-                    print("请重新双击启动程序，登录好之后再试一次。\n")
-                    raise SystemExit(5)
-            # 登录后的页面要真正加载出来才算数
-            await asyncio.sleep(2.0)
-            logged_in = await workspace_ready(context)
-
-            text = handoff_text(logged_in)
-            HANDOFF_PATH.write_text(text + "\n", encoding="utf-8")
-
-            print("\n" + "=" * 60)
-            if logged_in:
-                print("登录好了，Agile 已经可以开始用了。")
-            else:
-                print("窗口打开了，但看起来还没有登录完。")
-            print("=" * 60)
-            print("\n下面这段话，请整段复制（从「从这一行开始复制」到「复制到这一行结束」），")
-            print("然后粘贴发给 AI 助手。\n")
-            print(text)
-            print(f"\n（这段话也存了一份在这里，忘记复制可以再打开看：{HANDOFF_PATH}）")
-            print("\n" + "=" * 60)
-            print("重要：这个黑色窗口和 Agile 窗口都请保持开着，不要关。")
-            print("AI 会在你眼前操作那个 Agile 窗口。")
-            print("做完全部工作、确认不需要了，再一起关掉。")
-            print("=" * 60 + "\n", flush=True)
-
-            # 窗口留着，进程也留着 —— AI 通过调试端口接到同一个窗口上。
-            # 本进程创建的窗口随进程退出，复用已有窗口时只断开连接。
-            while True:
-                await asyncio.sleep(5)
-                if not context.pages:
-                    print("\nAgile 窗口被关掉了，这次就到这里。")
-                    break
-
-
-if __name__ == "__main__":
-    if "--version" in sys.argv or "-V" in sys.argv:
+def main():
+    if sys.argv[1:] in (["--version"], ["-V"]):
         print(f"agile-plm {PROJECT_VERSION}")
-    elif "--setup" in sys.argv:
+    elif sys.argv[1:] == ["--setup"]:
         setup()
-    elif "--start" in sys.argv:
-        try:
-            asyncio.run(start())
-        except KeyboardInterrupt:
-            print("\n已取消。")
-            raise SystemExit(1)
-    elif "--verify" in sys.argv:
-        try:
-            asyncio.run(verify())
-        except BaseException as error:
-            stage(f"验证器结束：{type(error).__name__}")
-            raise
+    elif sys.argv[1:]:
+        raise SystemExit("请通过 AI 客户端启动 MCP 服务。首次配置请运行「接入Agent.cmd」。")
     else:
-        # Windows 管道可能默认用 GBK，而 MCP 客户端按 UTF-8 读取进度。
         if hasattr(sys.stderr, "reconfigure"):
             sys.stderr.reconfigure(encoding="utf-8", errors="backslashreplace")
         app.run(transport="stdio")
+
+
+if __name__ == "__main__":
+    main()

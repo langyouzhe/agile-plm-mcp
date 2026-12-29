@@ -3,12 +3,11 @@
 跑法：python selftest.py
 覆盖：附件四态、附件比对、变更单、Where Used、页面探测、
       建单（预览/确认/读回/超时回查/未写入）、改字段（白名单/已发布拒绝/读回/未保存）。
-真实 Agile 上的表现仍需用 agile_plm_mcp.py --verify 单独验证。
+真实 Agile 上的表现仍需通过 MCP 客户端单独核对。
 """
 import asyncio
 import json
 import os
-import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -368,145 +367,6 @@ def field_html(mode, state):
     return FIELD_HTML.replace("__MODE__", mode).replace("__STATE__", json.dumps(state))
 
 
-async def desktop_checks(context, load):
-    """在隐藏的真实 Tk 窗口操作六个功能页，浏览器连接仅指向离线测试页。"""
-    import tempfile
-    import tkinter as tk
-    from unittest.mock import AsyncMock
-    import 助手 as cli
-    from agile_desktop import Desktop
-    from agile_results import make_report
-
-    root = tk.Tk()
-    root.withdraw()
-    errors = []
-    root.report_callback_exception = lambda typ, exc, tb: errors.append(str(exc))
-    window = Desktop(root, cli.run_action, cli.friendly_error, server.cn_header)
-    fields = window.fields
-
-    async def finish():
-        task = window.task
-        if task:
-            await asyncio.wait_for(task, 40)
-        root.update()
-
-    def text():
-        return window.message.cget("text")
-
-    try:
-        window.submit.invoke()
-        check("空料号留在窗口内提示", "料号" in text() and not window.task, text())
-        fields["item_number"].set("TEST-01")
-        # 不读取用户的启动状态，不接触本机已有 Edge 端口。
-        with patch.object(server, "attach_existing", return_value=None):
-            window.submit.invoke()
-            await finish()
-            check("断开连接时保留料号并提示重连",
-                  "连接 Edge" in text() and fields["item_number"].get() == "TEST-01", text())
-        await load(ITEM_HTML)
-        await context.pages[0].evaluate("document.querySelectorAll('option:nth-child(n+4)').forEach(o=>o.remove())")
-        browser = AsyncMock()
-        browser.is_connected = lambda: True
-        with patch.object(server, "attach_existing", return_value=(browser, context)), \
-                patch("开窗.open_window", new_callable=AsyncMock) as opener:
-            window.connect.invoke()
-            await finish()
-            check("重连后识别到主界面", opener.await_count == 1 and "已连接" in text(), text())
-            window.submit.invoke()
-            first = window.task
-            window.start()
-            check("查询期间禁止重复请求", first and window.task is first and
-                  window.submit.cget("text") == "停止")
-            await finish()
-            check("窗口按版本展示附件与空版本", window.choices == ("A", "B", "C")
-                  and len(window.table.get_children()) == 5 and "无附件" in window.report.text(), text())
-            window.query.set("COMMON")
-            check("按文件名筛选忽略大小写", len(window.table.get_children()) == 2)
-            with patch.object(root, "clipboard_clear"), patch.object(root, "clipboard_append") as clipboard:
-                window.copy_button.invoke()
-                check("复制筛选后的两行及表头", clipboard.call_args.args[0].count("\n") == 2)
-                window.table.selection_set(window.table.get_children()[0])
-                window.copy_button.invoke()
-                check("仅复制所选行", clipboard.call_args.args[0].count("\n") == 1)
-            window.details()
-            dialogs = [w for w in root.winfo_children() if isinstance(w, tk.Toplevel)]
-            check("打开行详情", len(dialogs) == 1)
-            for dialog in dialogs:
-                dialog.destroy()
-            window.tabs["比较"].invoke()
-            check("带入已查修订版", tuple(window.inputs["revision_a"].cget("values")) == ("A", "B", "C"))
-            fields["revision_a"].set("A")
-            fields["revision_b"].set("a")
-            window.submit.invoke()
-            check("窗口拦截相同版本", "相同" in text() and not window.task, text())
-            fields["revision_b"].set("B")
-            window.submit.invoke()
-            await finish()
-            check("窗口列出新增、移除及版本变化",
-                  window.report and ("版本变化", "common.pdf", "1", "2") in window.report.rows
-                  and len(window.report.rows) == 3, text())
-            for name, target in (("变更单", "ECO-000100"), ("用在哪", "ASM-002")):
-                window.tabs[name].invoke()
-                fields["revision"].set("A")
-                window.submit.invoke()
-                await finish()
-                check("窗口展示" + name + "明细", window.report and target in window.report.text(), text())
-            fields["item_number"].set("NEW")
-            check("切换料号清理旧版本和结果", not window.choices and not window.report
-                  and not fields["revision"].get() and not fields["revision_b"].get()
-                  and not window.table.get_children())
-        with tempfile.TemporaryDirectory() as tmp, patch.object(server, "PREVIEW_DIR", Path(tmp) / "previews"):
-            for i in range(1, 7):
-                (Path(tmp) / f"Att {i} to 12345.pdf").write_bytes(b"test")
-            window.tabs["看图纸"].invoke()
-            with patch("tkinter.filedialog.askdirectory", return_value=tmp):
-                window.browse.invoke()
-            window.submit.invoke()
-            await finish()
-            check("选择文件夹后离线检查", window.report and len(window.report.rows) == 6, text())
-            window.tabs["预览上传"].invoke()
-            fields["change_number"].set("DEMO-ECO-001")
-            fields["drawing_numbers"].set("12345，12345、77777")
-            window.submit.invoke()
-            await finish()
-            check("本地预览去重并列出缺失图纸", window.preview and Path(window.preview).is_file()
-                  and len(window.report.rows) == 7 and "未上传" in text(), text())
-            with patch("webbrowser.open") as opened:
-                window.open_preview.invoke()
-                check("预览按钮打开本地文件", opened.call_args.args[0] == Path(window.preview).as_uri())
-            fields["change_number"].set("DEMO-ECO-002")
-            check("更换单号后不再显示旧预览", not window.preview and not window.report)
-
-        async def wait_until_stopped(command, args, notify):
-            notify("正在读取第 1/3 个修订版")
-            await asyncio.Event().wait()
-
-        window.action = wait_until_stopped
-        window.tabs["查料号"].invoke()
-        window.submit.invoke()
-        await asyncio.sleep(.03)
-        root.update()
-        check("等待时显示具体进度", "1/3" in text(), text())
-        window.submit.invoke()
-        await finish()
-        check("停止后恢复查询按钮", not window.task and window.submit.cget("text") == "查询附件"
-              and "已停止" in text(), text())
-        window.start()
-        window.cancel()
-        await finish()
-        check("刚发起即停止也能恢复", not window.task and "已停止" in text(), text())
-        incomplete = make_report({"columns": None, "rows": None, "for_user": "未读全", "reason": "总数冲突"})
-        window.display({"columns": None, "rows": None, "for_user": "未读全", "reason": "总数冲突"})
-        check("不完整的表格不会误报无记录", "未读全" in text() and incomplete.notice in text(), text())
-        check("所有窗口事件无异常", not errors, errors)
-    finally:
-        window.close()
-        if window.task:
-            await asyncio.gather(window.task, return_exceptions=True)
-        root.destroy()
-
-
-
 INBOX_HTML = """<!doctype html><meta charset="utf-8"><input name="quickSearch">
 <a id="top_home" onclick="show(0)">Home</a>
 <div id="inboxTabs" hidden><ul></ul></div><main></main>
@@ -732,7 +592,6 @@ async def connection_checks(context):
     import tempfile
     from types import SimpleNamespace
     from unittest.mock import Mock
-    import 开窗 as launcher
 
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
@@ -740,7 +599,7 @@ async def connection_checks(context):
         exe.parent.mkdir(parents=True)
         exe.touch()
         with patch.dict(os.environ, {"AGILE_EDGE_PATH": "", "ProgramFiles(x86)": folder}):
-            check("两个启动入口优先识别 x86 安装目录", launcher.edge_path() == server.require_edge() == str(exe))
+            check("服务优先识别 x86 安装目录", server.require_edge() == str(exe))
         with patch.dict(os.environ, {"AGILE_EDGE_PATH": f'"{exe}"'}):
             check("带引号的自定义 Edge 路径", server.require_edge() == str(exe))
         with patch.dict(os.environ, {"AGILE_EDGE_PATH": str(root / "missing/msedge.exe")}):
@@ -1015,11 +874,7 @@ async def run_checks():
                   by_rev["I"])
             check("汇总四态计数", data["summary"] == {"ok": 6, "no_attachments": 1,
                                                       "incomplete": 1, "read_failed": 1}, data["summary"])
-            from agile_results import attachment_report
-            rep = attachment_report(data)
-            i_rows = [r for r in rep.rows if r[0] == "I"]
-            check("文字兜底行明确标注来源，不冒充表格读取",
-                  i_rows and all("文字提取" in r[3] for r in i_rows), i_rows)
+            check("文字兜底的 MCP 结果保留未核对提示", "未核对" in by_rev["I"]["reason"])
 
             print("\n[2] 附件比对")
             diff = await call(client, "compare_revision_attachments",
@@ -1370,39 +1225,23 @@ async def run_checks():
             check("读回仍是旧值时报 unknown",
                   done["status"] == "unknown" and done["read_back_value"] == "old text", done)
 
-            print("\n[11] 给 AI 的交接文字")
-            text = server.handoff_text(True)
-            check("交代了登录状态", "已经登录好了" in text, text[:80])
-            check("交代了权限", "你的权限" in text, text[:80])
-            check("要求每次回答交代缺什么文件", "还需要你给我什么" in text, "")
-            check("要求每次回答交代哪里要确认", "需要你确认的地方" in text, "")
-            check("要求改动前先预览再确认", "预览" in text and "确认" in text, "")
-            check("有明确的复制起止标记",
-                  "从这一行开始复制" in text and "复制到这一行结束" in text, "")
-            check("不含技术术语（禁令本身除外）",
-                  not any(word in text for word in ("Playwright", "MCP", "token", "环境变量", "locator")), "")
-            check("明确禁止 AI 说技术词",
-                  "不要出现工具名、字段名、状态码、JSON、报错原文" in text, "")
-            check("未登录时如实说明", "还没有登录" in server.handoff_text(False), "")
-
-            print("\n[12] 配置与启动")
+            print("\n[11] MCP 接入与配置")
+            from mcp_probe import EXPECTED_TOOLS
+            tools = {t.name for t in (await client.list_tools()).tools} - {"use_fixture"}
+            check("MCP 完整工具清单", tools == set(EXPECTED_TOOLS), tools)
+            check("服务启动时提供使用与确认说明", all(word in server.INSTRUCTIONS
+                  for word in ("query_workbench", "list_item_manufacturers", "预览", "确认")))
             check("配置键覆盖登录地址与两道闸门",
                   set(server.CONFIG_KEYS) == {"login_url", "edge_path", "cdp_port", "write_env", "test_hosts",
                                               "editable_fields", "upload_enabled"},
                   server.CONFIG_KEYS)
-            check("交接文字文件已定义", server.HANDOFF_PATH.name.endswith(".txt"),
-                  server.HANDOFF_PATH.name)
             check("浏览器配置目录固定，登录状态才能记住",
                   server.PROFILE_DIR.name == ".edge-profile", str(server.PROFILE_DIR))
 
-            print("\n[13] 窗口常驻与接入")
+            print("\n[12] Edge 连接")
             check("调试端口已配置，AI 才能接到同一个窗口",
                   server.CDP_URL.startswith("http://127.0.0.1:"), server.CDP_URL)
             check("有「接到已打开窗口」的能力", callable(server.attach_existing), "")
-            check("交接文字要求不要关窗口",
-                  "不要另开一个，也不要关掉它" in text, "")
-            check("交接文字不再说「先打开窗口」（窗口本来就开着）",
-                  "开始之前先打开 Agile 窗口" not in text, "")
             # 用一个没人监听的端口测「接不上」这条分支，结果不取决于本机是否开着启动器窗口。
             saved_url = server.CDP_URL
             server.CDP_URL = "http://127.0.0.1:1"
@@ -1412,34 +1251,7 @@ async def run_checks():
             finally:
                 server.CDP_URL = saved_url
 
-            print("\n[14] 命令行入口（不依赖 MCP 信任）")
-            import 开窗 as opener
-            import 助手 as cli
-            check("开窗器用独立进程，脚本退出窗口仍在",
-                  hasattr(subprocess, "DETACHED_PROCESS") and opener.edge_path() is not None,
-                  "")
-            check("开窗器检查端口避免重复开窗", callable(opener.port_open), "")
-            launch_args = opener.edge_args("edge.exe", 9333, "prof", "http://x/login")
-            check("开窗器放开弹窗（否则 Agile 卡在 handlePopupBlocker）",
-                  "--disable-popup-blocking" in launch_args, "")
-            check("开窗器允许内网 http 内容",
-                  "--allow-running-insecure-content" in launch_args, "")
-            check("开窗器带调试端口和固定配置目录",
-                  any("remote-debugging-port=9333" in a for a in launch_args)
-                  and any("user-data-dir=prof" in a for a in launch_args), "")
-            check("命令行假上下文带 report_progress",
-                  callable(cli._Ctx({}).report_progress), "")
-            check("命令行把错误翻成人话（有 happened / next_step）",
-                  hasattr(server.UserFacingError("x", "y", "z"), "happened"), "")
-            argv = ["助手.py", "状态", "--detail"]
-            parsed = cli.build_parser().parse_args([a for a in argv[1:] if a != "--detail"])
-            check("命令行能解析所有常用子命令",
-                  parsed.cmd == "状态" and hasattr(parsed, "item_number") is False, "")
-
-            print("\n[15] 图形窗口与六项操作")
-            await desktop_checks(context, load)
-
-            print("\n[16] 个人工作台")
+            print("\n[13] 个人工作台")
             await workbench_checks(page, load, client, call)
 
         await browser.close()

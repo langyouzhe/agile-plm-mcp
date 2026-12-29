@@ -58,14 +58,15 @@ async def check():
     print(f"工具：{len(names)} 个")
     for name in names:
         print(f"  - {name}")
-    print("服务提示：" + ("已随握手下发" if (startup.instructions or "").strip() else "未下发"))
+    has_instructions = bool((startup.instructions or "").strip())
+    print("服务提示：" + ("已随握手下发" if has_instructions else "未下发"))
     server_version = startup.serverInfo.version
     if server_version != VERSION:
         print(f"版本不一致：服务握手返回 {server_version or '空'}，项目版本应为 {VERSION}。")
         print("请确认 MCP 服务运行的是本项目最新文件，并重启客户端后重试。")
     if missing:
         print("缺少工具：" + "、".join(missing))
-    if server_version != VERSION or missing:
+    if server_version != VERSION or missing or not has_instructions:
         return 1
     print(f"版本核对通过：{VERSION}")
     print("自检通过：服务能启动、能握手、工具清单完整；没有调用工具，也没有打开浏览器。")

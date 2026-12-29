@@ -1,4 +1,4 @@
-"""Desktop and MCP launch settings. Only connect to an explicitly selected local endpoint."""
+"""Edge settings for the MCP service. Only connect to a local endpoint."""
 import os
 from pathlib import Path
 import socket

@@ -25,16 +25,10 @@ def main():
         return 1
     if not VENV_PYTHON.is_file():
         print("还没有准备好 Python 运行环境。")
-        print("请先双击「接入Agent.cmd」，或运行「启动助手.cmd --setup」完成安装和设置。")
+        print("请先双击「接入Agent.cmd」准备环境并配置服务。")
         return 1
-    config = {
-        "mcpServers": {
-            "agile-plm": {
-                "command": str(VENV_PYTHON),
-                "args": [str(SERVER)],
-            }
-        }
-    }
+    entry = {"command": str(VENV_PYTHON), "args": [str(SERVER)]}
+    config = {"mcpServers": {"agile-plm": entry}}
     text = json.dumps(config, ensure_ascii=False, indent=2)
     try:
         OUTPUT.write_text(text + "\n", encoding="utf-8")
@@ -44,14 +38,19 @@ def main():
     print("已生成 MCP 配置片段：", OUTPUT)
     print(text)
     print()
-    print("怎么用：")
-    print("  1. 打开你的 AI 客户端里的 MCP / MCP 服务器设置。")
-    print("  2. 把上面的 agile-plm 这一项合并进它的 mcpServers（已有的其他服务不要删）。")
-    print("     如果客户端只接受命令行或列表方式，就按它界面里的提示填 command 和 args。")
-    print("  3. 保存后重启该客户端，让它重新加载 MCP 工具。")
+    print("使用 TOML 的客户端可复制下面三行")
+    print("[mcp_servers.agile-plm]")
+    for key, value in entry.items():
+        print(f"{key} = {json.dumps(value, ensure_ascii=False)}")
+    print()
+    print("按 AI 客户端支持的格式选用一份配置，保留你已有的其他服务。")
+    print("如果界面要求分栏填写，请选本地 stdio 服务，使用以下两个路径。")
+    print(f"  启动程序  {VENV_PYTHON}")
+    print(f"  唯一参数  {SERVER}")
+    print("保存后重新启动 AI 客户端。")
     if not CONFIG_FILE.is_file() and not os.getenv("AGILE_LOGIN_URL"):
         print()
-        print("提醒：还没检测到 Agile 登录地址。请先运行「启动助手.cmd --setup」完成设置。")
+        print("提醒：还没检测到 Agile 登录地址。请先运行「接入Agent.cmd --setup」完成设置。")
     print()
     print("首次使用：在对话里说「打开 Agile」，在打开的专用 Edge 里登录后，再用中文提问。")
     return 0
